@@ -1,0 +1,222 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private mapping of a signed-in user to their selected floor, table number, display name, and cropped avatar.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberId": {
+          "type": "string",
+          "description": "Role/table slot identifier (WORK_FOUNDER, WORK_CEO, WORK_HR, WORK_MANAGER_T1..100, WORK_EMPLOYEE_T1..100, or legacy F0_T1..F10_T100)",
+          "minLength": 5,
+          "maxLength": 20,
+          "pattern": "^(WORK_(FOUNDER|CEO|HR)|WORK_(MANAGER|EMPLOYEE)_T([1-9]|[1-9][0-9]|100)|F([0-9]|10)_T([1-9]|[1-9][0-9]|100))$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Member display name",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "role": {
+          "type": "string",
+          "enum": ["founder", "ceo", "hr", "manager", "employee"],
+          "description": "Work role determining table requirement and directory shard"
+        },
+        "floor": {
+          "type": "integer",
+          "description": "Directory shard index (0=founder, 1=ceo, 2=hr, 3=manager, 4=employee, or legacy floor 0..10)"
+        },
+        "table": {
+          "type": "integer",
+          "description": "Table number 0 for Founder/CEO/HR (no table), or 1 to 100 for Manager/Employee"
+        },
+        "avatar": {
+          "type": "string",
+          "description": "Compressed square cropped profile photo data URL or empty string",
+          "maxLength": 32000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated"
+        }
+      },
+      "required": ["userId", "memberId", "name", "role", "floor", "table", "avatar", "createdAt", "updatedAt"]
+    },
+    "FloorDirectory": {
+      "title": "Floor Directory Shard",
+      "description": "Spark-plan optimized shard containing up to 100 member entries for a single floor (1 read per floor).",
+      "type": "object",
+      "properties": {
+        "floor": {
+          "type": "integer",
+          "description": "Floor number from 0 (G) to 10"
+        },
+        "lastSlotId": {
+          "type": "string",
+          "description": "Most recently updated role/table slot identifier",
+          "pattern": "^(WORK_(FOUNDER|CEO|HR)|WORK_(MANAGER|EMPLOYEE)_T([1-9]|[1-9][0-9]|100)|F([0-9]|10)_T([1-9]|[1-9][0-9]|100))$"
+        },
+        "lastUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who made the latest update",
+          "maxLength": 128
+        },
+        "members": {
+          "type": "object",
+          "description": "Map of slotId to compact member metadata { uid, memberId, name, role, floor, table, avatar, updatedAtMs }"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest floor directory update"
+        }
+      },
+      "required": ["floor", "lastSlotId", "lastUid", "members", "updatedAt"]
+    },
+    "ChatRoom": {
+      "title": "Chat Room",
+      "description": "Direct (1:1) or group conversation metadata with compact readBy seen receipt timestamps.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "description": "Deterministic DM id or generated group id",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["dm", "group"],
+          "description": "Conversation type"
+        },
+        "title": {
+          "type": "string",
+          "description": "Group name or empty string for DM",
+          "maxLength": 80
+        },
+        "participantIds": {
+          "type": "array",
+          "description": "Bounded list of member slot IDs (max 50)"
+        },
+        "participantUids": {
+          "type": "array",
+          "description": "Bounded list of Firebase Auth UIDs for rule-enforced queries (max 50)"
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "UID of the creator",
+          "maxLength": 128
+        },
+        "createdBySlot": {
+          "type": "string",
+          "description": "Member slot ID of the creator",
+          "maxLength": 10
+        },
+        "lastMessageText": {
+          "type": "string",
+          "description": "Preview text of the latest message (max 160 chars)",
+          "maxLength": 160
+        },
+        "lastMessageSender": {
+          "type": "string",
+          "description": "Display name of the sender of the latest message",
+          "maxLength": 60
+        },
+        "lastMessageAtMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds of latest message for 10-minute preview expiry"
+        },
+        "readBy": {
+          "type": "object",
+          "description": "Map of slotId to epoch ms of the latest message seen by that member"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "roomId",
+        "type",
+        "title",
+        "participantIds",
+        "participantUids",
+        "createdByUid",
+        "createdBySlot",
+        "lastMessageText",
+        "lastMessageSender",
+        "lastMessageAtMs",
+        "readBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomMessageStream": {
+      "title": "Ephemeral Room Message Stream",
+      "description": "Single rolling document per room holding up to 60 messages from the last 10 minutes (1 read per room open, auto-pruned on write).",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "participantUids": {
+          "type": "array",
+          "description": "Synced UID allowlist from parent room (max 50)"
+        },
+        "messages": {
+          "type": "array",
+          "description": "Rolling array of max 60 active messages within the 10-minute window"
+        },
+        "lastSenderUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["roomId", "participantUids", "messages", "lastSenderUid", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile document keyed by Firebase Auth UID."
+    },
+    "/floors/{floorId}": {
+      "schema": { "$ref": "#/entities/FloorDirectory" },
+      "description": "Sharded floor directory (floor_0 through floor_10) for 1-read floor lookups."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/ChatRoom" },
+      "description": "DM and group room metadata with readBy seen timestamps."
+    },
+    "/roomMessages/{roomId}": {
+      "schema": { "$ref": "#/entities/RoomMessageStream" },
+      "description": "Ephemeral 10-minute rolling message buffer for each chat room."
+    }
+  }
+}

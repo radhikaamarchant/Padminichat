@@ -1,0 +1,282 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Shared Primitives ----------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomId(id) {
+      return id is string && id.size() >= 4 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidFloorDocId(id) {
+      return id is string && id.size() >= 7 && id.size() <= 8 && id.matches('^floor_([0-9]|10)$');
+    }
+
+    function isValidRole(r) {
+      return r in ['founder', 'ceo', 'hr', 'manager', 'employee'];
+    }
+
+    function isValidSlotId(slot) {
+      return slot is string && slot.size() >= 5 && slot.size() <= 20 &&
+        slot.matches('^(WORK_(FOUNDER|CEO|HR)|WORK_(MANAGER|EMPLOYEE)_T([1-9]|[1-9][0-9]|100)|F([0-9]|10)_T([1-9]|[1-9][0-9]|100))$');
+    }
+
+    function isValidFloorNum(f) {
+      return f is int && f >= 0 && f <= 10;
+    }
+
+    function isValidTableForRole(role, t) {
+      return t is int && (
+        (role in ['founder', 'ceo', 'hr'] && t == 0) ||
+        (role in ['manager', 'employee'] && t >= 1 && t <= 100)
+      );
+    }
+
+    function isRoomParticipant(roomId) {
+      return exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+        (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.participantUids);
+    }
+
+    function isValidFloorMemberEntry(entry) {
+      return entry is map &&
+        entry.keys().hasAll(['uid', 'memberId', 'name', 'role', 'floor', 'table', 'avatar', 'updatedAtMs']) &&
+        entry.keys().hasOnly(['uid', 'memberId', 'name', 'role', 'floor', 'table', 'avatar', 'updatedAtMs']) &&
+        isValidId(entry.uid) &&
+        entry.uid == request.auth.uid &&
+        isValidSlotId(entry.memberId) &&
+        entry.name is string && entry.name.size() >= 2 && entry.name.size() <= 60 &&
+        isValidRole(entry.role) &&
+        isValidFloorNum(entry.floor) &&
+        isValidTableForRole(entry.role, entry.table) &&
+        entry.avatar is string && entry.avatar.size() <= 32000 &&
+        entry.updatedAtMs is int && entry.updatedAtMs >= 0;
+    }
+
+    // ---------- Entity Validation Blueprints ----------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['userId', 'memberId', 'name', 'role', 'floor', 'table', 'avatar', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'memberId', 'name', 'role', 'floor', 'table', 'avatar', 'createdAt', 'updatedAt']) &&
+        isValidId(data.userId) &&
+        data.userId == request.auth.uid &&
+        isValidSlotId(data.memberId) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 60 &&
+        isValidRole(data.role) &&
+        isValidFloorNum(data.floor) &&
+        isValidTableForRole(data.role, data.table) &&
+        data.avatar is string && data.avatar.size() <= 32000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFloorDirectory(data) {
+      return data.keys().hasAll(['floor', 'lastSlotId', 'lastUid', 'members', 'updatedAt']) &&
+        data.keys().hasOnly(['floor', 'lastSlotId', 'lastUid', 'members', 'updatedAt']) &&
+        isValidFloorNum(data.floor) &&
+        isValidSlotId(data.lastSlotId) &&
+        isValidId(data.lastUid) &&
+        data.members is map && data.members.size() <= 100 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChatRoom(data) {
+      return data.keys().hasAll([
+          'roomId', 'type', 'title', 'participantIds', 'participantUids',
+          'createdByUid', 'createdBySlot', 'lastMessageText', 'lastMessageSender',
+          'lastMessageAtMs', 'readBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'roomId', 'type', 'title', 'participantIds', 'participantUids',
+          'createdByUid', 'createdBySlot', 'lastMessageText', 'lastMessageSender',
+          'lastMessageAtMs', 'readBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidRoomId(data.roomId) &&
+        (data.type == 'dm' || data.type == 'group') &&
+        data.title is string && data.title.size() <= 80 &&
+        data.participantIds is list && data.participantIds.size() >= 1 && data.participantIds.size() <= 50 &&
+        data.participantIds[0] is string &&
+        data.participantUids is list && data.participantUids.size() >= 1 && data.participantUids.size() <= 50 &&
+        data.participantUids[0] is string &&
+        isValidId(data.createdByUid) &&
+        isValidSlotId(data.createdBySlot) &&
+        data.lastMessageText is string && data.lastMessageText.size() <= 160 &&
+        data.lastMessageSender is string && data.lastMessageSender.size() <= 60 &&
+        data.lastMessageAtMs is int && data.lastMessageAtMs >= 0 &&
+        data.readBy is map && data.readBy.size() <= 50 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRoomMessageStream(data) {
+      return data.keys().hasAll(['roomId', 'participantUids', 'messages', 'lastSenderUid', 'updatedAt']) &&
+        data.keys().hasOnly(['roomId', 'participantUids', 'messages', 'lastSenderUid', 'updatedAt']) &&
+        isValidRoomId(data.roomId) &&
+        data.participantUids is list && data.participantUids.size() >= 1 && data.participantUids.size() <= 50 &&
+        data.participantUids[0] is string &&
+        data.messages is list && data.messages.size() <= 60 &&
+        isValidId(data.lastSenderUid) &&
+        data.updatedAt is timestamp;
+    }
+
+    // ---------- Connection Check ----------
+    match /test/{docId} {
+      allow get: if isSignedIn() && docId == 'connection';
+    }
+
+    // ---------- User Profiles (owner-only) ----------
+    match /users/{userId} {
+      allow get: if isVerifiedEmail() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isVerifiedEmail() && isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedEmail() && isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'memberId', 'name', 'role', 'floor', 'table', 'avatar', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedEmail() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // ---------- Floor Directory Shards (1 read per floor) ----------
+    match /floors/{floorId} {
+      allow get: if isVerifiedEmail() && isValidFloorDocId(floorId);
+      allow list: if false;
+      allow create: if isVerifiedEmail() && isValidFloorDocId(floorId) &&
+        isValidFloorDirectory(incoming()) &&
+        incoming().lastUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().members.size() == 1 &&
+        (incoming().lastSlotId in incoming().members) &&
+        isValidFloorMemberEntry(incoming().members[incoming().lastSlotId]);
+      allow update: if isVerifiedEmail() && isValidFloorDocId(floorId) &&
+        isValidFloorDirectory(incoming()) &&
+        incoming().lastUid == request.auth.uid &&
+        incoming().floor == existing().floor &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'lastSlotId', 'lastUid', 'members', 'updatedAt'
+        ]) &&
+        incoming().members.diff(existing().members).affectedKeys().hasOnly([incoming().lastSlotId]) && (
+          // Action: Claim or update own floor-table slot
+          (
+            (incoming().lastSlotId in incoming().members) &&
+            isValidFloorMemberEntry(incoming().members[incoming().lastSlotId]) &&
+            (
+              !(incoming().lastSlotId in existing().members) ||
+              existing().members[incoming().lastSlotId].uid == request.auth.uid
+            )
+          ) ||
+          // Action: Release own previous slot when moving tables/floors
+          (
+            !(incoming().lastSlotId in incoming().members) &&
+            (incoming().lastSlotId in existing().members) &&
+            existing().members[incoming().lastSlotId].uid == request.auth.uid
+          )
+        );
+      allow delete: if false;
+    }
+
+    // ---------- Chat Rooms (DM & Group) ----------
+    match /rooms/{roomId} {
+      allow get: if isVerifiedEmail() && isValidRoomId(roomId) &&
+        (request.auth.uid in existing().participantUids);
+      allow list: if isVerifiedEmail() &&
+        (request.auth.uid in resource.data.participantUids);
+      allow create: if isVerifiedEmail() && isValidRoomId(roomId) &&
+        isValidChatRoom(incoming()) &&
+        incoming().roomId == roomId &&
+        incoming().createdByUid == request.auth.uid &&
+        (request.auth.uid in incoming().participantUids) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedEmail() && isValidRoomId(roomId) &&
+        isValidChatRoom(incoming()) &&
+        (request.auth.uid in existing().participantUids) &&
+        incoming().roomId == existing().roomId &&
+        incoming().type == existing().type &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdBySlot == existing().createdBySlot &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action: Update preview when sending a message (+ readBy)
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastMessageText', 'lastMessageSender', 'lastMessageAtMs', 'readBy', 'updatedAt'
+          ]) ||
+          // Action: Mark seen receipt
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'readBy', 'updatedAt'
+          ]) ||
+          // Action: Update clear preview when clearing messages
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastMessageText', 'lastMessageSender', 'lastMessageAtMs', 'updatedAt'
+          ]) ||
+          // Action: Group creator updates group title or members
+          (
+            existing().type == 'group' &&
+            existing().createdByUid == request.auth.uid &&
+            (request.auth.uid in incoming().participantUids) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'participantIds', 'participantUids', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedEmail() && isValidRoomId(roomId) &&
+        existing().type == 'group' &&
+        existing().createdByUid == request.auth.uid;
+    }
+
+    // ---------- Ephemeral 10-Minute Rolling Message Streams ----------
+    match /roomMessages/{roomId} {
+      allow get: if isVerifiedEmail() && isValidRoomId(roomId) &&
+        isRoomParticipant(roomId);
+      allow list: if false;
+      allow create: if isVerifiedEmail() && isValidRoomId(roomId) &&
+        isValidRoomMessageStream(incoming()) &&
+        incoming().roomId == roomId &&
+        incoming().lastSenderUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isRoomParticipant(roomId);
+      allow update: if isVerifiedEmail() && isValidRoomId(roomId) &&
+        isValidRoomMessageStream(incoming()) &&
+        incoming().roomId == existing().roomId &&
+        incoming().lastSenderUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'participantUids', 'messages', 'lastSenderUid', 'updatedAt'
+        ]) &&
+        isRoomParticipant(roomId);
+      allow delete: if isVerifiedEmail() && isValidRoomId(roomId) &&
+        exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+        get(/databases/$(database)/documents/rooms/$(roomId)).data.createdByUid == request.auth.uid;
+    }
+  }
+}

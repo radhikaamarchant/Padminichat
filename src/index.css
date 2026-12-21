@@ -1,0 +1,67 @@
+@import "tailwindcss";
+
+@theme {
+  --color-li-blue: #0a66c2;
+  --color-li-blue-hover: #004182;
+  --color-li-blue-soft: #e8f3ff;
+  --color-li-bg: #f4f2ee;
+  --color-li-surface: #ffffff;
+  --color-li-border: #e0dfdc;
+  --color-li-divider: #ebebeb;
+  --color-li-ink: #191919;
+  --color-li-muted: #5e5e5e;
+  --color-li-green: #057642;
+  --color-li-amber: #b24020;
+  --font-sans: "Source Sans 3", "Noto Sans Gujarati", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  font-family: var(--font-sans);
+  background-color: #f4f2ee;
+  color: #191919;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle LinkedIn-style scrollbars */
+.chat-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.chat-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chat-scroll::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.16);
+  border-radius: 9999px;
+}
+
+.chat-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.28);
+}
+
+/* Safe area padding for mobile notched devices */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
