@@ -5,6 +5,31 @@ import type {
   PadminiUser,
   UserStatus,
 } from '../types';
+import {
+  localAddGroupMember,
+  localClearRoom,
+  localConnectEvents,
+  localCreateAccount,
+  localCreateGroup,
+  localDeleteGroup,
+  localDeleteStatus,
+  localFetchFileBlob,
+  localFetchSync,
+  localGenerateNumber,
+  localGetMe,
+  localLoginWithAgree,
+  localLogout,
+  localLookupAccounts,
+  localMarkRoomRead,
+  localOpenDm,
+  localPostStatus,
+  localRequestOtp,
+  localSendMessage,
+  localUpdateProfile,
+  localUploadAttachment,
+  localVerifyOtp,
+  localViewStatus,
+} from './localBackend';
 
 export type ServerEvent =
   | { type: 'auth:ok'; userId: string; onlineUserIds: string[] }
@@ -22,7 +47,18 @@ export type ServerEvent =
   | { type: 'status:deleted'; statusId: string }
   | { type: 'pong' };
 
+const RAW_API_BASE =
+  typeof import.meta.env.VITE_API_URL === 'string'
+    ? import.meta.env.VITE_API_URL.trim().replace(/\/+$/, '')
+    : '';
+
+function buildUrl(path: string): string {
+  return RAW_API_BASE ? `${RAW_API_BASE}${path}` : path;
+}
+
 let memorySessionToken = '';
+let backendMode: 'unknown' | 'remote' | 'local' = 'unknown';
+let probePromise: Promise<'remote' | 'local'> | null = null;
 
 export function setSessionToken(token: string): void {
   memorySessionToken = token;
@@ -36,6 +72,10 @@ export function clearSessionToken(): void {
   memorySessionToken = '';
 }
 
+export function isLocalMode(): boolean {
+  return backendMode === 'local';
+}
+
 class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -43,6 +83,45 @@ class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
   }
+}
+
+async function detectBackendMode(): Promise<'remote' | 'local'> {
+  if (backendMode !== 'unknown') return backendMode;
+  if (probePromise) return probePromise;
+
+  probePromise = (async () => {
+    try {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(buildUrl('/api/auth/me'), {
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'PadminiChat' },
+        signal: controller.signal,
+      });
+      window.clearTimeout(timeoutId);
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        backendMode = 'remote';
+        return 'remote';
+      }
+      backendMode = 'local';
+      return 'local';
+    } catch {
+      backendMode = 'local';
+      return 'local';
+    } finally {
+      probePromise = null;
+    }
+  })();
+
+  return probePromise;
+}
+
+function isStaticHostFallbackError(res: Response): boolean {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (ct.includes('text/html')) return true;
+  if (res.status === 404 || res.status === 405 || res.status === 501) return true;
+  return false;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -55,11 +134,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${memorySessionToken}`);
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(buildUrl(path), {
     ...init,
     headers,
     credentials: 'include',
   });
+
+  if (isStaticHostFallbackError(res)) {
+    backendMode = 'local';
+    throw new ApiError('BACKEND_UNAVAILABLE', res.status || 404);
+  }
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
@@ -74,26 +158,67 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 // ---------- Auth ----------
 export async function getMe(): Promise<{ user: PadminiUser } | null> {
-  const res = await request<{ user: PadminiUser | null }>('/api/auth/me');
-  return res.user ? { user: res.user } : null;
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localGetMe();
+  try {
+    const res = await request<{ user: PadminiUser | null }>('/api/auth/me');
+    return res.user ? { user: res.user } : null;
+  } catch (err) {
+    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
+      return localGetMe();
+    }
+    throw err;
+  }
 }
 
-export function generateNumber(): Promise<{ phone: string }> {
-  return request<{ phone: string }>('/api/auth/generate-number');
+export async function generateNumber(): Promise<{ phone: string }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localGenerateNumber();
+  try {
+    return await request<{ phone: string }>('/api/auth/generate-number');
+  } catch (err) {
+    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
+      return localGenerateNumber();
+    }
+    throw err;
+  }
 }
 
-export function requestOtp(phone: string): Promise<{ challengeId: string; phone: string; autoOtp: string }> {
-  return request('/api/auth/request-otp', {
-    method: 'POST',
-    body: JSON.stringify({ phone }),
-  });
+export async function requestOtp(
+  phone: string,
+): Promise<{ challengeId: string; phone: string; autoOtp: string }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localRequestOtp(phone);
+  try {
+    return await request('/api/auth/request-otp', {
+      method: 'POST',
+      body: JSON.stringify({ phone }),
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
+      return localRequestOtp(phone);
+    }
+    throw err;
+  }
 }
 
-export function verifyOtp(challengeId: string, otp: string): Promise<{ verifiedToken: string; phone: string }> {
-  return request('/api/auth/verify-otp', {
-    method: 'POST',
-    body: JSON.stringify({ challengeId, otp }),
-  });
+export async function verifyOtp(
+  challengeId: string,
+  otp: string,
+): Promise<{ verifiedToken: string; phone: string }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localVerifyOtp(challengeId, otp);
+  try {
+    return await request('/api/auth/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify({ challengeId, otp }),
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
+      return localVerifyOtp(challengeId, otp);
+    }
+    throw err;
+  }
 }
 
 export async function createAccount(payload: {
@@ -102,45 +227,85 @@ export async function createAccount(payload: {
   avatar: string;
   about?: string;
 }): Promise<{ user: PadminiUser; sessionToken: string }> {
-  const res = await request<{ user: PadminiUser; sessionToken: string }>('/api/auth/create-account', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-  setSessionToken(res.sessionToken);
-  return res;
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localCreateAccount(payload);
+  try {
+    const res = await request<{ user: PadminiUser; sessionToken: string }>('/api/auth/create-account', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setSessionToken(res.sessionToken);
+    return res;
+  } catch (err) {
+    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
+      return localCreateAccount(payload);
+    }
+    throw err;
+  }
 }
 
-export function lookupAccounts(query: string): Promise<{ users: PadminiUser[] }> {
-  return request(`/api/auth/lookup?q=${encodeURIComponent(query)}`);
+export async function lookupAccounts(query: string): Promise<{ users: PadminiUser[] }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localLookupAccounts(query);
+  try {
+    return await request(`/api/auth/lookup?q=${encodeURIComponent(query)}`);
+  } catch (err) {
+    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
+      return localLookupAccounts(query);
+    }
+    throw err;
+  }
 }
 
-export async function loginWithAgree(userId: string): Promise<{ user: PadminiUser; sessionToken: string }> {
-  const res = await request<{ user: PadminiUser; sessionToken: string }>('/api/auth/login', {
-    method: 'POST',
-    body: JSON.stringify({ userId, agreed: true }),
-  });
-  setSessionToken(res.sessionToken);
-  return res;
+export async function loginWithAgree(
+  userId: string,
+): Promise<{ user: PadminiUser; sessionToken: string }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localLoginWithAgree(userId);
+  try {
+    const res = await request<{ user: PadminiUser; sessionToken: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ userId, agreed: true }),
+    });
+    setSessionToken(res.sessionToken);
+    return res;
+  } catch (err) {
+    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
+      return localLoginWithAgree(userId);
+    }
+    throw err;
+  }
 }
 
 export async function logout(): Promise<void> {
+  if (backendMode === 'local') {
+    localLogout();
+    clearSessionToken();
+    return;
+  }
   try {
     await request('/api/auth/logout', { method: 'POST' });
+  } catch {
+    // Ignore logout failure on static hosts
   } finally {
     clearSessionToken();
   }
 }
 
 // ---------- Data Sync & Profile ----------
-export function fetchSync(): Promise<InitialSyncPayload> {
+export async function fetchSync(): Promise<InitialSyncPayload> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localFetchSync();
   return request<InitialSyncPayload>('/api/sync');
 }
 
-export function updateProfile(payload: {
+export async function updateProfile(payload: {
   name: string;
   avatar: string;
   about: string;
 }): Promise<{ user: PadminiUser }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localUpdateProfile(payload);
   return request('/api/profile', {
     method: 'PATCH',
     body: JSON.stringify(payload),
@@ -148,34 +313,40 @@ export function updateProfile(payload: {
 }
 
 // ---------- Rooms & Messages ----------
-export function openDm(otherUserId: string): Promise<{ room: ChatRoom; messages: ChatMessage[] }> {
+export async function openDm(otherUserId: string): Promise<{ room: ChatRoom; messages: ChatMessage[] }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localOpenDm(otherUserId);
   return request('/api/rooms/dm', {
     method: 'POST',
     body: JSON.stringify({ otherUserId }),
   });
 }
 
-export function createGroup(
+export async function createGroup(
   title: string,
   participantIds: string[],
 ): Promise<{ room: ChatRoom; messages: ChatMessage[] }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localCreateGroup(title, participantIds);
   return request('/api/rooms/group', {
     method: 'POST',
     body: JSON.stringify({ title, participantIds }),
   });
 }
 
-export function sendMessage(
+export async function sendMessage(
   roomId: string,
   text: string,
 ): Promise<{ message: ChatMessage; room: ChatRoom }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localSendMessage(roomId, text);
   return request(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
     method: 'POST',
     body: JSON.stringify({ text }),
   });
 }
 
-export function uploadAttachment(
+export async function uploadAttachment(
   roomId: string,
   payload: {
     name: string;
@@ -184,6 +355,8 @@ export function uploadAttachment(
     caption?: string;
   },
 ): Promise<{ message: ChatMessage; room: ChatRoom }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localUploadAttachment(roomId, payload);
   return request(`/api/rooms/${encodeURIComponent(roomId)}/upload`, {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -191,13 +364,16 @@ export function uploadAttachment(
 }
 
 export async function fetchAuthorizedFileBlob(url: string, download = false): Promise<Blob> {
+  if (url.startsWith('local-file://')) {
+    return localFetchFileBlob(url);
+  }
   const headers = new Headers();
   headers.set('X-Requested-With', 'PadminiChat');
   if (memorySessionToken) {
     headers.set('Authorization', `Bearer ${memorySessionToken}`);
   }
   const target = download ? `${url}${url.includes('?') ? '&' : '?'}download=1` : url;
-  const res = await fetch(target, {
+  const res = await fetch(buildUrl(target), {
     credentials: 'include',
     headers,
   });
@@ -207,62 +383,80 @@ export async function fetchAuthorizedFileBlob(url: string, download = false): Pr
   return res.blob();
 }
 
-export function markRoomRead(roomId: string, seenAtMs: number): Promise<{ room: ChatRoom }> {
+export async function markRoomRead(roomId: string, seenAtMs: number): Promise<{ room: ChatRoom }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localMarkRoomRead(roomId, seenAtMs);
   return request(`/api/rooms/${encodeURIComponent(roomId)}/read`, {
     method: 'POST',
     body: JSON.stringify({ seenAtMs }),
   });
 }
 
-export function clearRoom(roomId: string): Promise<{ room: ChatRoom }> {
+export async function clearRoom(roomId: string): Promise<{ room: ChatRoom }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localClearRoom(roomId);
   return request(`/api/rooms/${encodeURIComponent(roomId)}/clear`, {
     method: 'POST',
   });
 }
 
-export function addGroupMember(roomId: string, userId: string): Promise<{ room: ChatRoom }> {
+export async function addGroupMember(roomId: string, userId: string): Promise<{ room: ChatRoom }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localAddGroupMember(roomId, userId);
   return request(`/api/rooms/${encodeURIComponent(roomId)}/members`, {
     method: 'POST',
     body: JSON.stringify({ userId }),
   });
 }
 
-export function deleteGroup(roomId: string): Promise<{ ok: boolean }> {
+export async function deleteGroup(roomId: string): Promise<{ ok: boolean }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localDeleteGroup(roomId);
   return request(`/api/rooms/${encodeURIComponent(roomId)}`, {
     method: 'DELETE',
   });
 }
 
 // ---------- Status ----------
-export function postStatus(payload: {
+export async function postStatus(payload: {
   kind: 'text' | 'image';
   text?: string;
   bgColor?: string;
   imageUrl?: string;
 }): Promise<{ status: UserStatus }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localPostStatus(payload);
   return request('/api/statuses', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
 }
 
-export function viewStatus(statusId: string): Promise<{ status: UserStatus }> {
+export async function viewStatus(statusId: string): Promise<{ status: UserStatus }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localViewStatus(statusId);
   return request(`/api/statuses/${encodeURIComponent(statusId)}/view`, {
     method: 'POST',
   });
 }
 
-export function deleteStatus(statusId: string): Promise<{ ok: boolean }> {
+export async function deleteStatus(statusId: string): Promise<{ ok: boolean }> {
+  const mode = await detectBackendMode();
+  if (mode === 'local') return localDeleteStatus(statusId);
   return request(`/api/statuses/${encodeURIComponent(statusId)}`, {
     method: 'DELETE',
   });
 }
 
-// ---------- WebSocket Manager ----------
+// ---------- WebSocket / BroadcastChannel Manager ----------
 export function connectSocket(
   onEvent: (event: ServerEvent) => void,
   onStatusChange?: (connected: boolean) => void,
 ): () => void {
+  if (backendMode === 'local') {
+    return localConnectEvents(onEvent, onStatusChange);
+  }
+
   let closedByClient = false;
   let socket: WebSocket | null = null;
   let reconnectTimer: number | null = null;
@@ -280,11 +474,19 @@ export function connectSocket(
     }
   };
 
+  const getWsUrl = () => {
+    if (RAW_API_BASE) {
+      const parsed = new URL(RAW_API_BASE);
+      const proto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${parsed.host}/ws`;
+    }
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${window.location.host}/ws`;
+  };
+
   const open = () => {
     if (closedByClient) return;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws`;
-    socket = new WebSocket(wsUrl);
+    socket = new WebSocket(getWsUrl());
 
     socket.addEventListener('open', () => {
       attempt = 0;
