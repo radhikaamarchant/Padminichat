@@ -6,35 +6,39 @@ import type {
   UserStatus,
 } from '../types';
 import {
-  localAddGroupMember,
-  localClearRoom,
-  localConnectEvents,
-  localCreateAccount,
-  localCreateGroup,
-  localDeleteGroup,
-  localDeleteStatus,
-  localFetchFileBlob,
-  localFetchSync,
-  localGenerateNumber,
-  localGetMe,
-  localLoginWithAgree,
-  localLogout,
-  localLookupAccounts,
-  localMarkRoomRead,
-  localOpenDm,
-  localPostStatus,
-  localRequestOtp,
-  localSendMessage,
-  localUpdateProfile,
-  localUploadAttachment,
-  localVerifyOtp,
-  localViewStatus,
-} from './localBackend';
+  fsAddGroupMember,
+  fsClearRoom,
+  fsCreateAccount,
+  fsCreateGroup,
+  fsDeleteGroup,
+  fsDeleteStatus,
+  fsFetchFileBlob,
+  fsFetchSync,
+  fsGenerateNumber,
+  fsGetMe,
+  fsLoginWithAgree,
+  fsLogout,
+  fsLookupAccounts,
+  fsMarkRoomRead,
+  fsOpenDm,
+  fsPostStatus,
+  fsRequestOtp,
+  fsSendMessage,
+  fsSubscribeLive,
+  fsSubscribeRoomMessages,
+  fsUpdateProfile,
+  fsUploadAttachment,
+  fsVerifyOtp,
+  fsViewStatus,
+} from './firestoreBackend';
 
 export type ServerEvent =
   | { type: 'auth:ok'; userId: string; onlineUserIds: string[] }
   | { type: 'auth:error'; error: string }
   | { type: 'presence:update'; onlineUserIds: string[] }
+  | { type: 'users:sync'; users: PadminiUser[]; onlineUserIds: string[] }
+  | { type: 'rooms:sync'; rooms: ChatRoom[] }
+  | { type: 'statuses:sync'; statuses: UserStatus[] }
   | { type: 'user:joined'; user: PadminiUser }
   | { type: 'user:updated'; user: PadminiUser }
   | { type: 'room:updated'; room: ChatRoom }
@@ -52,28 +56,23 @@ const RAW_API_BASE =
     ? import.meta.env.VITE_API_URL.trim().replace(/\/+$/, '')
     : '';
 
+// Use custom remote Express backend ONLY if VITE_API_URL is explicitly configured.
+// Otherwise use Cloud Firestore everywhere (Vercel, Netlify, AI Studio, iPhone/Android PWA)
+// so every user on every device shares the exact same real-time database!
+const USE_REMOTE_SERVER = Boolean(RAW_API_BASE);
+
 function buildUrl(path: string): string {
-  return RAW_API_BASE ? `${RAW_API_BASE}${path}` : path;
+  return `${RAW_API_BASE}${path}`;
 }
 
 let memorySessionToken = '';
-let backendMode: 'unknown' | 'remote' | 'local' = 'unknown';
-let probePromise: Promise<'remote' | 'local'> | null = null;
 
 export function setSessionToken(token: string): void {
   memorySessionToken = token;
 }
 
-export function getSessionToken(): string {
-  return memorySessionToken;
-}
-
 export function clearSessionToken(): void {
   memorySessionToken = '';
-}
-
-export function isLocalMode(): boolean {
-  return backendMode === 'local';
 }
 
 class ApiError extends Error {
@@ -83,45 +82,6 @@ class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
   }
-}
-
-async function detectBackendMode(): Promise<'remote' | 'local'> {
-  if (backendMode !== 'unknown') return backendMode;
-  if (probePromise) return probePromise;
-
-  probePromise = (async () => {
-    try {
-      const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 3500);
-      const res = await fetch(buildUrl('/api/auth/me'), {
-        credentials: 'include',
-        headers: { 'X-Requested-With': 'PadminiChat' },
-        signal: controller.signal,
-      });
-      window.clearTimeout(timeoutId);
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        backendMode = 'remote';
-        return 'remote';
-      }
-      backendMode = 'local';
-      return 'local';
-    } catch {
-      backendMode = 'local';
-      return 'local';
-    } finally {
-      probePromise = null;
-    }
-  })();
-
-  return probePromise;
-}
-
-function isStaticHostFallbackError(res: Response): boolean {
-  const ct = (res.headers.get('content-type') || '').toLowerCase();
-  if (ct.includes('text/html')) return true;
-  if (res.status === 404 || res.status === 405 || res.status === 501) return true;
-  return false;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -140,11 +100,6 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     credentials: 'include',
   });
 
-  if (isStaticHostFallbackError(res)) {
-    backendMode = 'local';
-    throw new ApiError('BACKEND_UNAVAILABLE', res.status || 404);
-  }
-
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
     const message =
@@ -158,67 +113,35 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 // ---------- Auth ----------
 export async function getMe(): Promise<{ user: PadminiUser } | null> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localGetMe();
-  try {
-    const res = await request<{ user: PadminiUser | null }>('/api/auth/me');
-    return res.user ? { user: res.user } : null;
-  } catch (err) {
-    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
-      return localGetMe();
-    }
-    throw err;
-  }
+  if (!USE_REMOTE_SERVER) return fsGetMe();
+  const res = await request<{ user: PadminiUser | null }>('/api/auth/me');
+  return res.user ? { user: res.user } : null;
 }
 
 export async function generateNumber(): Promise<{ phone: string }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localGenerateNumber();
-  try {
-    return await request<{ phone: string }>('/api/auth/generate-number');
-  } catch (err) {
-    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
-      return localGenerateNumber();
-    }
-    throw err;
-  }
+  if (!USE_REMOTE_SERVER) return fsGenerateNumber();
+  return request<{ phone: string }>('/api/auth/generate-number');
 }
 
 export async function requestOtp(
   phone: string,
 ): Promise<{ challengeId: string; phone: string; autoOtp: string }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localRequestOtp(phone);
-  try {
-    return await request('/api/auth/request-otp', {
-      method: 'POST',
-      body: JSON.stringify({ phone }),
-    });
-  } catch (err) {
-    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
-      return localRequestOtp(phone);
-    }
-    throw err;
-  }
+  if (!USE_REMOTE_SERVER) return fsRequestOtp(phone);
+  return request('/api/auth/request-otp', {
+    method: 'POST',
+    body: JSON.stringify({ phone }),
+  });
 }
 
 export async function verifyOtp(
   challengeId: string,
   otp: string,
 ): Promise<{ verifiedToken: string; phone: string }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localVerifyOtp(challengeId, otp);
-  try {
-    return await request('/api/auth/verify-otp', {
-      method: 'POST',
-      body: JSON.stringify({ challengeId, otp }),
-    });
-  } catch (err) {
-    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
-      return localVerifyOtp(challengeId, otp);
-    }
-    throw err;
-  }
+  if (!USE_REMOTE_SERVER) return fsVerifyOtp(challengeId, otp);
+  return request('/api/auth/verify-otp', {
+    method: 'POST',
+    body: JSON.stringify({ challengeId, otp }),
+  });
 }
 
 export async function createAccount(payload: {
@@ -227,66 +150,40 @@ export async function createAccount(payload: {
   avatar: string;
   about?: string;
 }): Promise<{ user: PadminiUser; sessionToken: string }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localCreateAccount(payload);
-  try {
-    const res = await request<{ user: PadminiUser; sessionToken: string }>('/api/auth/create-account', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    setSessionToken(res.sessionToken);
-    return res;
-  } catch (err) {
-    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
-      return localCreateAccount(payload);
-    }
-    throw err;
-  }
+  if (!USE_REMOTE_SERVER) return fsCreateAccount(payload);
+  const res = await request<{ user: PadminiUser; sessionToken: string }>('/api/auth/create-account', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  setSessionToken(res.sessionToken);
+  return res;
 }
 
 export async function lookupAccounts(query: string): Promise<{ users: PadminiUser[] }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localLookupAccounts(query);
-  try {
-    return await request(`/api/auth/lookup?q=${encodeURIComponent(query)}`);
-  } catch (err) {
-    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
-      return localLookupAccounts(query);
-    }
-    throw err;
-  }
+  if (!USE_REMOTE_SERVER) return fsLookupAccounts(query);
+  return request(`/api/auth/lookup?q=${encodeURIComponent(query)}`);
 }
 
 export async function loginWithAgree(
   userId: string,
 ): Promise<{ user: PadminiUser; sessionToken: string }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localLoginWithAgree(userId);
-  try {
-    const res = await request<{ user: PadminiUser; sessionToken: string }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ userId, agreed: true }),
-    });
-    setSessionToken(res.sessionToken);
-    return res;
-  } catch (err) {
-    if (err instanceof ApiError && err.message === 'BACKEND_UNAVAILABLE') {
-      return localLoginWithAgree(userId);
-    }
-    throw err;
-  }
+  if (!USE_REMOTE_SERVER) return fsLoginWithAgree(userId);
+  const res = await request<{ user: PadminiUser; sessionToken: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ userId, agreed: true }),
+  });
+  setSessionToken(res.sessionToken);
+  return res;
 }
 
 export async function logout(): Promise<void> {
-  if (backendMode === 'local') {
-    localLogout();
+  if (!USE_REMOTE_SERVER) {
+    fsLogout();
     clearSessionToken();
     return;
   }
   try {
     await request('/api/auth/logout', { method: 'POST' });
-  } catch {
-    // Ignore logout failure on static hosts
   } finally {
     clearSessionToken();
   }
@@ -294,8 +191,7 @@ export async function logout(): Promise<void> {
 
 // ---------- Data Sync & Profile ----------
 export async function fetchSync(): Promise<InitialSyncPayload> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localFetchSync();
+  if (!USE_REMOTE_SERVER) return fsFetchSync();
   return request<InitialSyncPayload>('/api/sync');
 }
 
@@ -304,8 +200,7 @@ export async function updateProfile(payload: {
   avatar: string;
   about: string;
 }): Promise<{ user: PadminiUser }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localUpdateProfile(payload);
+  if (!USE_REMOTE_SERVER) return fsUpdateProfile(payload);
   return request('/api/profile', {
     method: 'PATCH',
     body: JSON.stringify(payload),
@@ -313,9 +208,10 @@ export async function updateProfile(payload: {
 }
 
 // ---------- Rooms & Messages ----------
-export async function openDm(otherUserId: string): Promise<{ room: ChatRoom; messages: ChatMessage[] }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localOpenDm(otherUserId);
+export async function openDm(
+  otherUserId: string,
+): Promise<{ room: ChatRoom; messages: ChatMessage[] }> {
+  if (!USE_REMOTE_SERVER) return fsOpenDm(otherUserId);
   return request('/api/rooms/dm', {
     method: 'POST',
     body: JSON.stringify({ otherUserId }),
@@ -326,8 +222,7 @@ export async function createGroup(
   title: string,
   participantIds: string[],
 ): Promise<{ room: ChatRoom; messages: ChatMessage[] }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localCreateGroup(title, participantIds);
+  if (!USE_REMOTE_SERVER) return fsCreateGroup(title, participantIds);
   return request('/api/rooms/group', {
     method: 'POST',
     body: JSON.stringify({ title, participantIds }),
@@ -338,8 +233,7 @@ export async function sendMessage(
   roomId: string,
   text: string,
 ): Promise<{ message: ChatMessage; room: ChatRoom }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localSendMessage(roomId, text);
+  if (!USE_REMOTE_SERVER) return fsSendMessage(roomId, text);
   return request(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
     method: 'POST',
     body: JSON.stringify({ text }),
@@ -355,8 +249,7 @@ export async function uploadAttachment(
     caption?: string;
   },
 ): Promise<{ message: ChatMessage; room: ChatRoom }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localUploadAttachment(roomId, payload);
+  if (!USE_REMOTE_SERVER) return fsUploadAttachment(roomId, payload);
   return request(`/api/rooms/${encodeURIComponent(roomId)}/upload`, {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -364,8 +257,8 @@ export async function uploadAttachment(
 }
 
 export async function fetchAuthorizedFileBlob(url: string, download = false): Promise<Blob> {
-  if (url.startsWith('local-file://')) {
-    return localFetchFileBlob(url);
+  if (url.startsWith('firestore-file://')) {
+    return fsFetchFileBlob(url);
   }
   const headers = new Headers();
   headers.set('X-Requested-With', 'PadminiChat');
@@ -384,8 +277,7 @@ export async function fetchAuthorizedFileBlob(url: string, download = false): Pr
 }
 
 export async function markRoomRead(roomId: string, seenAtMs: number): Promise<{ room: ChatRoom }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localMarkRoomRead(roomId, seenAtMs);
+  if (!USE_REMOTE_SERVER) return fsMarkRoomRead(roomId, seenAtMs);
   return request(`/api/rooms/${encodeURIComponent(roomId)}/read`, {
     method: 'POST',
     body: JSON.stringify({ seenAtMs }),
@@ -393,16 +285,14 @@ export async function markRoomRead(roomId: string, seenAtMs: number): Promise<{ 
 }
 
 export async function clearRoom(roomId: string): Promise<{ room: ChatRoom }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localClearRoom(roomId);
+  if (!USE_REMOTE_SERVER) return fsClearRoom(roomId);
   return request(`/api/rooms/${encodeURIComponent(roomId)}/clear`, {
     method: 'POST',
   });
 }
 
 export async function addGroupMember(roomId: string, userId: string): Promise<{ room: ChatRoom }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localAddGroupMember(roomId, userId);
+  if (!USE_REMOTE_SERVER) return fsAddGroupMember(roomId, userId);
   return request(`/api/rooms/${encodeURIComponent(roomId)}/members`, {
     method: 'POST',
     body: JSON.stringify({ userId }),
@@ -410,8 +300,7 @@ export async function addGroupMember(roomId: string, userId: string): Promise<{ 
 }
 
 export async function deleteGroup(roomId: string): Promise<{ ok: boolean }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localDeleteGroup(roomId);
+  if (!USE_REMOTE_SERVER) return fsDeleteGroup(roomId);
   return request(`/api/rooms/${encodeURIComponent(roomId)}`, {
     method: 'DELETE',
   });
@@ -424,8 +313,7 @@ export async function postStatus(payload: {
   bgColor?: string;
   imageUrl?: string;
 }): Promise<{ status: UserStatus }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localPostStatus(payload);
+  if (!USE_REMOTE_SERVER) return fsPostStatus(payload);
   return request('/api/statuses', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -433,28 +321,26 @@ export async function postStatus(payload: {
 }
 
 export async function viewStatus(statusId: string): Promise<{ status: UserStatus }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localViewStatus(statusId);
+  if (!USE_REMOTE_SERVER) return fsViewStatus(statusId);
   return request(`/api/statuses/${encodeURIComponent(statusId)}/view`, {
     method: 'POST',
   });
 }
 
 export async function deleteStatus(statusId: string): Promise<{ ok: boolean }> {
-  const mode = await detectBackendMode();
-  if (mode === 'local') return localDeleteStatus(statusId);
+  if (!USE_REMOTE_SERVER) return fsDeleteStatus(statusId);
   return request(`/api/statuses/${encodeURIComponent(statusId)}`, {
     method: 'DELETE',
   });
 }
 
-// ---------- WebSocket / BroadcastChannel Manager ----------
+// ---------- Real-Time Subscriptions ----------
 export function connectSocket(
   onEvent: (event: ServerEvent) => void,
   onStatusChange?: (connected: boolean) => void,
 ): () => void {
-  if (backendMode === 'local') {
-    return localConnectEvents(onEvent, onStatusChange);
+  if (!USE_REMOTE_SERVER) {
+    return fsSubscribeLive(onEvent, onStatusChange);
   }
 
   let closedByClient = false;
@@ -475,13 +361,9 @@ export function connectSocket(
   };
 
   const getWsUrl = () => {
-    if (RAW_API_BASE) {
-      const parsed = new URL(RAW_API_BASE);
-      const proto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
-      return `${proto}//${parsed.host}/ws`;
-    }
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${window.location.host}/ws`;
+    const parsed = new URL(RAW_API_BASE);
+    const proto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${parsed.host}/ws`;
   };
 
   const open = () => {
@@ -536,4 +418,14 @@ export function connectSocket(
       socket.close();
     }
   };
+}
+
+export function subscribeRoomMessages(
+  roomId: string,
+  onMessages: (roomId: string, messages: ChatMessage[]) => void,
+): () => void {
+  if (!USE_REMOTE_SERVER) {
+    return fsSubscribeRoomMessages(roomId, onMessages);
+  }
+  return () => {};
 }

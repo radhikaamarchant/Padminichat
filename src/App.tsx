@@ -16,6 +16,7 @@ import {
   postStatus,
   sendMessage,
   setSessionToken,
+  subscribeRoomMessages,
   updateProfile,
   uploadAttachment,
   viewStatus,
@@ -86,6 +87,25 @@ function PadminiApp() {
       case 'auth:ok':
       case 'presence:update':
         setOnlineUserIds(event.onlineUserIds);
+        break;
+      case 'users:sync':
+        setUsers(event.users);
+        setOnlineUserIds(event.onlineUserIds);
+        setSelf((prev) => {
+          if (!prev) return prev;
+          const updated = event.users.find((u) => u.id === prev.id);
+          return updated ?? prev;
+        });
+        break;
+      case 'rooms:sync':
+        setRooms(event.rooms);
+        setActiveRoomId((prev) => {
+          if (!prev) return null;
+          return event.rooms.some((r) => r.roomId === prev) ? prev : null;
+        });
+        break;
+      case 'statuses:sync':
+        setStatuses(event.statuses);
         break;
       case 'user:joined':
         setUsers((prev) =>
@@ -172,6 +192,13 @@ function PadminiApp() {
     if (!self) return;
     return connectSocket(handleServerEvent);
   }, [self?.id, handleServerEvent]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!self || !activeRoomId) return;
+    return subscribeRoomMessages(activeRoomId, (roomId, liveMessages) => {
+      setMessagesByRoom((prev) => ({ ...prev, [roomId]: liveMessages }));
+    });
+  }, [self?.id, activeRoomId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleAuthenticated = async (user: PadminiUser, sessionToken?: string) => {
     if (sessionToken) {

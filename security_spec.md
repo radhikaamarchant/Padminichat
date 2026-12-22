@@ -1,27 +1,31 @@
-# Security Specification — Padmini Chat
+# Security Specification — Padmini Chat (Cross-Device Real-Time Firestore)
+
+## Important Design Note
+Per explicit user requirement, Padmini Chat does **not** use Google Sign-In, Gmail, or passwords. Users join with a globally unique auto-generated 10-digit Padmini number (locked atomically via `/padminiPhones/{phone}`). Because `request.auth` is intentionally null for this flow, rules cannot verify a Firebase Auth UID; instead, rules strictly enforce schema blueprints, ID/phone regex hardening, immutable identity fields, bounded queries, and size limits to prevent malformed writes, shadow fields, duplicate numbers, and document bloat.
 
 ## 1. Data Invariants
-1. **Identity & Verified Email**: All live Firestore reads and writes require `request.auth != null && request.auth.token.email_verified == true`.
-2. **Owner-Only Profile Mutation**: A user can only read, create, and update `/users/{userId}` where `userId == request.auth.uid`, and `incoming().userId == request.auth.uid`.
-3. **Floor Shard Slot Integrity**: `/floors/{floorId}` allows only `floor_0` through `floor_10` (floors 0..10, max 100 tables per floor). Updates require `incoming().lastUid == request.auth.uid` and strictly validate `lastSlotId` pattern `^F([0-9]|10)_T([1-9]|[1-9][0-9]|100)$`. A user can only modify the single slot they claimed in `members.diff(existing().members).affectedKeys().hasOnly([incoming().lastSlotId])`, preventing overwriting another member's entry.
-4. **Participant-Gated Rooms**: `/rooms/{roomId}` list queries strictly enforce `request.auth.uid in resource.data.participantUids`. Single-document `get`, `update`, and `delete` require membership in `existing().participantUids`. `createdByUid` and `createdBySlot` and `roomId` and `type` and `createdAt` are immutable after creation.
-5. **Master Gate Message Streams**: `/roomMessages/{roomId}` enforces Master Gate via `get(/databases/$(database)/documents/rooms/$(roomId)).data.participantUids` — only current participants of the room can read or write its rolling message stream. `messages` array is strictly capped at `<= 60` items to prevent document bloat / denial-of-wallet.
-6. **Server Timestamps Only**: All `createdAt` and `updatedAt` fields must equal `request.time`.
-7. **Strict Keys & Size Bounds**: Every create validates `hasAll` + `hasOnly`, every update splits into named actions with `affectedKeys().hasOnly(...)`, every string has a `.size()` limit, and every path ID validates `isValidId()`.
+1. **Default-Deny Safety Net**: Any unmatched path is denied (`allow read, write: if false;`).
+2. **Global Phone Uniqueness**: `/padminiPhones/{phone}` is create-only and immutable (`allow update, delete: if false;`), matching `^[6-9][0-9]{9}$`. Signup executes inside a Firestore transaction so two devices can never claim the same 10-digit number.
+3. **Immutable Identity Fields**: In `/padminiUsers/{userId}`, `id`, `phone`, and `createdAtMs` cannot change on update. Only `name`, `avatar`, `about`, `updatedAtMs`, and `lastSeenAtMs` can be modified.
+4. **Participant-Bounded Rooms**: `/padminiRooms/{roomId}` restricts `participantIds` to `1..100` items and `readBy` to `<= 100` entries. `roomId`, `type`, `createdById`, and `createdAtMs` are immutable.
+5. **Immutable Messages**: `/padminiRooms/{roomId}/messages/{messageId}` messages cannot be edited (`allow update: if false;`), have strict size bounds (`text <= 2000`), and verify the parent room exists on create.
+6. **Status Validation**: `/padminiStatuses/{statusId}` only allows `kind` in `['text', 'image']`, caps `imageUrl <= 220000`, `text <= 220`, `viewerIds <= 200`, and only permits updating `viewerIds`.
+7. **Chunked File Safety**: `/padminiFiles/{fileId}` enforces `sizeBytes <= 10485760` (10 MB), `chunkCount` in `1..32`, and `/chunks/{chunkId}` enforces `data.size() <= 450000` (well under Firestore's 1 MiB doc limit) with immutable chunks (`allow update: if false;`).
+8. **Bounded List Queries**: Every `allow list` enforces `request.query.limit <= MAX`.
 
 ## 2. Dirty Dozen Attack Payloads (Expected: `PERMISSION_DENIED`)
-1. **Unauthenticated read** of `/rooms/dm_F0_T1__F1_T2` without auth token.
-2. **Unverified email write** to `/users/{uid}` where `email_verified == false`.
-3. **Identity spoofing**: Creating `/users/otherUid` with `userId: 'otherUid'` as attacker UID.
-4. **Shadow field injection**: Creating `/users/{uid}` with extra field `isAdmin: true`.
-5. **Oversized avatar DoS**: Writing `avatar` string of length `> 32000` chars to `/users/{uid}`.
-6. **Invalid floor/table**: Writing `floor: 15` or `table: 150` to `/users/{uid}`.
-7. **ID poisoning**: Creating `/rooms/../../bad!` with invalid characters or length `> 64`.
-8. **Foreign slot hijack**: Updating `/floors/floor_3` to overwrite another member's `members.F3_T10` slot without owning it.
-9. **Unauthorized room query**: Listing `/rooms` where caller UID is NOT in `resource.data.participantUids`.
-10. **Non-participant message read**: Reading `/roomMessages/{roomId}` when caller is not in the parent room's `participantUids`.
-11. **Array bloat / Denial-of-Wallet**: Pushing `61` messages into `/roomMessages/{roomId}.messages`.
-12. **Timestamp tampering**: Creating `/rooms/{roomId}` with client-forged `createdAt` timestamp instead of `request.time`.
+1. Writing to an unknown collection `/arbitrary/doc`.
+2. Creating `/padminiPhones/12345` (invalid 10-digit pattern).
+3. Updating or deleting an existing `/padminiPhones/9000100001` lock.
+4. Creating `/padminiUsers/{id}` with shadow field `isAdmin: true`.
+5. Changing `phone` or `createdAtMs` during a `/padminiUsers/{id}` update.
+6. Uploading an oversized avatar (`> 60000` chars) to `/padminiUsers/{id}`.
+7. ID poisoning: creating `/padminiRooms/bad$$id!` with invalid characters.
+8. Adding `101` users to `participantIds` in `/padminiRooms/{roomId}`.
+9. Creating a message in a non-existent room `/padminiRooms/missing_room/messages/m1`.
+10. Modifying an existing chat message (`update`).
+11. Injecting a `> 450000` char chunk into `/padminiFiles/{id}/chunks/0`.
+12. Unbounded `list` query on `/padminiUsers` without `limit <= 200`.
 
-## 3. Verification Note
-Use `eslint` with `@firebase/eslint-plugin-security-rules` to audit `DRAFT_firestore.rules` -> `firestore.rules`, then deploy via `DeployRules` RPC.
+## 3. Hardening Recommendation
+Because this app intentionally omits Gmail/Google/password authentication by user request, anyone with the deployed URL can join and view directory/status/room data permitted by these rules. If the app is later shared broadly outside a trusted team, enable Firebase Auth (e.g., Phone Auth or Custom Tokens) and gate every rule on `request.auth != null`.
