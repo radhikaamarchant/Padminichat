@@ -30,11 +30,11 @@ function resolveSizeClasses(size: NonNullable<AvatarProps['size']>, className: s
 }
 
 const BG_PALETTE = [
-  'bg-[#DCE6F1] text-[#0A66C2]',
-  'bg-[#E7F3EF] text-[#057642]',
+  'bg-[#D9FDD3] text-[#005C4B]',
+  'bg-[#E7F3EF] text-[#008069]',
+  'bg-[#E8F4F8] text-[#0E7490]',
   'bg-[#F3EADF] text-[#8B5A2B]',
   'bg-[#EAE8F5] text-[#534AB7]',
-  'bg-[#F6E8E8] text-[#9E3A3A]',
 ];
 
 function pickTone(name: string): string {
@@ -94,7 +94,7 @@ export function GroupAvatar({ members, size = 'md' }: GroupAvatarProps) {
   if (members.length < 2) {
     return (
       <div
-        className={`${boxCls} inline-flex shrink-0 items-center justify-center rounded-full border border-[#E0DFDC] bg-[#E8F3FF] text-[#0A66C2]`}
+        className={`${boxCls} inline-flex shrink-0 items-center justify-center rounded-full border border-[#D9E7E2] bg-[#E7F6F1] text-[#008069]`}
       >
         <Users className={size === 'sm' ? 'h-4 w-4' : 'h-4 w-4 sm:h-5 sm:w-5'} aria-hidden="true" />
       </div>

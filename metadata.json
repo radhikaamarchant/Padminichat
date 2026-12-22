@@ -1,6 +1,6 @@
 {
   "name": "Padmini Chat",
-  "description": "Fast, LinkedIn-styled internal team messaging and floor directory app for mobile and desktop with real-time Firebase sync, groups, avatar seen receipts, and 10-minute auto-deleting chats.",
+  "description": "Fast WhatsApp-style real-time messaging app for mobile and desktop with auto-generated 10-digit numbers, instant OTP verification, persistent chats, groups, and live user status updates.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

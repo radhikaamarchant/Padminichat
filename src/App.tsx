@@ -1,790 +1,488 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { LogOut, MessageSquare, Users } from 'lucide-react';
-import { auth, googleProvider, isQuotaExceededError, testConnection } from './services/firebase';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { CircleDashed, Loader2, MessageCircle, UserCircle2, Users } from 'lucide-react';
+import type { AppTab, ChatMessage, ChatRoom, PadminiUser, UserStatus } from './types';
 import {
-  addMemberToGroup,
-  clearRoomMessages,
-  createGroupRoom,
-  createOrOpenDmRoom,
-  deleteGroupRoom,
-  fetchFloorMembers,
-  fetchUserProfile,
+  addGroupMember,
+  clearRoom,
+  connectSocket,
+  createGroup,
+  deleteGroup,
+  deleteStatus,
+  fetchSync,
+  getMe,
+  logout,
   markRoomRead,
-  saveUserProfileToFirestore,
-  sendRoomMessage,
-  subscribeRoomMessages,
-  subscribeUserRooms,
-} from './services/chatStore';
-import {
-  SAMPLE_AVATARS,
-  loadPreviewState,
-  previewAddMemberToGroup,
-  previewClearMessages,
-  previewCreateGroup,
-  previewCreateOrOpenDm,
-  previewDeleteGroup,
-  previewMarkRead,
-  previewSaveProfile,
-  previewSendMessage,
-  subscribePreviewSync,
-} from './services/previewStore';
-import { Avatar } from './components/Avatar';
-import { ChatView } from './components/ChatView';
+  openDm,
+  postStatus,
+  sendMessage,
+  setSessionToken,
+  updateProfile,
+  uploadAttachment,
+  viewStatus,
+  type ServerEvent,
+} from './services/api';
+import { isRoomUnread } from './utils/chatLogic';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
+import { ChatView } from './components/ChatView';
+import { StatusView } from './components/StatusView';
 import { MemberView } from './components/MemberView';
+import { ProfileView } from './components/ProfileView';
 import { NewGroupModal } from './components/NewGroupModal';
-import { formatMemberLocation, isRoomUnread, parseSlotId } from './utils/chatLogic';
-import type { AppMode, BackendMode, ChatMessage, ChatRoom, MemberEntry, WorkRole } from './types';
+import { Avatar } from './components/Avatar';
 
-const PREVIEW_SESSION_KEY = 'padmini_preview_session_v2';
-
-function groupMembersByFloor(map: Record<string, MemberEntry>): Record<number, Record<string, MemberEntry>> {
-  const byFloor: Record<number, Record<string, MemberEntry>> = {};
-  for (const m of Object.values(map)) {
-    if (!byFloor[m.floor]) byFloor[m.floor] = {};
-    byFloor[m.floor][m.memberId] = m;
-  }
-  return byFloor;
-}
-
-function AppShell() {
-  const [authReady, setAuthReady] = useState(false);
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [backendMode, setBackendMode] = useState<BackendMode | null>(null);
-  const [selfProfile, setSelfProfile] = useState<MemberEntry | null>(null);
-
-  const [mode, setMode] = useState<AppMode>('chat');
-  const [authBusy, setAuthBusy] = useState(false);
-  const [authError, setAuthError] = useState('');
-
-  const [selectedFloor, setSelectedFloor] = useState<number>(0);
-  const [membersByFloor, setMembersByFloor] = useState<Record<number, Record<string, MemberEntry>>>({});
-  const [loadingFloor, setLoadingFloor] = useState<number | null>(null);
-
+function PadminiApp() {
+  const [booting, setBooting] = useState(true);
+  const [self, setSelf] = useState<PadminiUser | null>(null);
+  const [users, setUsers] = useState<PadminiUser[]>([]);
   const [rooms, setRooms] = useState<ChatRoom[]>([]);
+  const [messagesByRoom, setMessagesByRoom] = useState<Record<string, ChatMessage[]>>({});
+  const [statuses, setStatuses] = useState<UserStatus[]>([]);
+  const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
+
+  const [activeTab, setActiveTab] = useState<AppTab>('chats');
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [sending, setSending] = useState(false);
-  const [chatError, setChatError] = useState('');
   const [newGroupOpen, setNewGroupOpen] = useState(false);
 
-  const loadedFloorsRef = useRef<Set<number>>(new Set());
-  const readDebounceRef = useRef<number | null>(null);
-
-  // Startup connection check (mandatory Firebase pattern)
-  useEffect(() => {
-    void testConnection();
-  }, []);
-
-  // Flattened member lookup map across all loaded floors for fast avatar & seen receipt display
-  const memberMap = useMemo(() => {
-    const map: Record<string, MemberEntry> = {};
-    for (const fMap of Object.values(membersByFloor)) {
-      for (const m of Object.values(fMap)) {
-        map[m.memberId] = m;
+  const loadFullSync = useCallback(async () => {
+    const data = await fetchSync();
+    setSelf(data.self);
+    setUsers(data.users);
+    setRooms(data.rooms);
+    setMessagesByRoom(data.messagesByRoom);
+    setStatuses(data.statuses);
+    setOnlineUserIds(data.onlineUserIds);
+    setActiveRoomId((prev) => {
+      if (prev && data.rooms.some((r) => r.roomId === prev)) return prev;
+      if (window.innerWidth >= 768 && data.rooms.length > 0) {
+        return data.rooms[0].roomId;
       }
-    }
-    if (selfProfile) {
-      map[selfProfile.memberId] = selfProfile;
-    }
-    return map;
-  }, [membersByFloor, selfProfile]);
-
-  const allLoadedMembers = useMemo(
-    () =>
-      Object.values(memberMap)
-        .filter((m) => !selfProfile || m.memberId !== selfProfile.memberId)
-        .sort((a, b) => a.floor - b.floor || a.table - b.table),
-    [memberMap, selfProfile],
-  );
-
-  // Load preview state helper (updates selfProfile only when values change to prevent render loops)
-  const refreshPreviewSnapshot = useCallback((currentSlot?: string) => {
-    const st = loadPreviewState();
-    setMembersByFloor(groupMembersByFloor(st.members));
-    const roomList = Object.values(st.rooms).sort(
-      (a, b) => (b.lastMessageAtMs || b.updatedAtMs || 0) - (a.lastMessageAtMs || a.updatedAtMs || 0),
-    );
-    const activeSlot = currentSlot ?? localStorage.getItem(PREVIEW_SESSION_KEY) ?? '';
-    const filteredRooms = activeSlot
-      ? roomList.filter((r) => r.participantIds.includes(activeSlot))
-      : roomList;
-    setRooms(filteredRooms);
-    if (activeSlot && st.members[activeSlot]) {
-      const next = st.members[activeSlot];
-      setSelfProfile((prev) => {
-        if (
-          prev &&
-          prev.memberId === next.memberId &&
-          prev.name === next.name &&
-          prev.role === next.role &&
-          prev.floor === next.floor &&
-          prev.table === next.table &&
-          prev.avatar === next.avatar &&
-          prev.updatedAtMs === next.updatedAtMs
-        ) {
-          return prev;
-        }
-        return next;
-      });
-    }
-  }, []);
-
-  // Firebase Auth listener + ?autostart=1 support for seamless preview boot
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      if (user) {
-        setBackendMode('firebase');
-        setAuthError('');
-        try {
-          const profile = await fetchUserProfile(user.uid);
-          if (profile) {
-            setSelfProfile(profile);
-            setSelectedFloor(profile.floor);
-          } else {
-            setSelfProfile(null);
-          }
-        } catch (err) {
-          setAuthError(
-            isQuotaExceededError(err)
-              ? 'Firebase daily free quota exceeded. Try again after midnight Pacific.'
-              : 'Could not load your profile from Firebase.',
-          );
-        } finally {
-          setAuthReady(true);
-        }
-      } else {
-        // Check saved preview session or ?autostart=1
-        const params = new URLSearchParams(window.location.search);
-        const autoStart = params.get('autostart') === '1';
-        const savedPreviewSlot = localStorage.getItem(PREVIEW_SESSION_KEY);
-        if (autoStart || savedPreviewSlot) {
-          const st = loadPreviewState();
-          const chosenSlot =
-            savedPreviewSlot && st.members[savedPreviewSlot] ? savedPreviewSlot : 'WORK_FOUNDER';
-          localStorage.setItem(PREVIEW_SESSION_KEY, chosenSlot);
-          const profile = st.members[chosenSlot];
-          if (profile) {
-            setBackendMode('preview');
-            setSelfProfile(profile);
-            setSelectedFloor(profile.floor);
-            refreshPreviewSnapshot(chosenSlot);
-            // Default open the seeded team group on desktop so screen is rich & live
-            if (window.innerWidth >= 768 && st.rooms['grp_padmini_core']) {
-              setActiveRoomId('grp_padmini_core');
-            }
-          }
-        } else {
-          setBackendMode(null);
-          setSelfProfile(null);
-        }
-        setAuthReady(true);
-      }
+      return null;
     });
-    return () => unsubscribe();
-  }, [refreshPreviewSnapshot]);
+  }, []);
 
-  // Floor directory loader (cached in localStorage, 1 Firestore read per floor)
-  const loadFloor = useCallback(
-    async (floor: number, forceRefresh = false) => {
-      setSelectedFloor(floor);
-      if (backendMode === 'preview') {
-        refreshPreviewSnapshot(selfProfile?.memberId);
-        return;
-      }
-      if (backendMode !== 'firebase' || !firebaseUser) return;
-      if (!forceRefresh && loadedFloorsRef.current.has(floor)) return;
-
-      setLoadingFloor(floor);
+  useEffect(() => {
+    let active = true;
+    (async () => {
       try {
-        const members = await fetchFloorMembers(floor, forceRefresh);
-        loadedFloorsRef.current.add(floor);
-        setMembersByFloor((prev) => ({ ...prev, [floor]: members }));
-      } catch (err) {
-        setChatError(
-          isQuotaExceededError(err)
-            ? 'Daily Firebase read quota exceeded. Using cached data.'
-            : 'Unable to load floor directory right now.',
-        );
+        const me = await getMe();
+        if (active && me?.user) {
+          setSelf(me.user);
+          await loadFullSync();
+        }
+      } catch {
+        // Stay on LoginScreen
       } finally {
-        setLoadingFloor((curr) => (curr === floor ? null : curr));
+        if (active) setBooting(false);
       }
-    },
-    [backendMode, firebaseUser, refreshPreviewSnapshot, selfProfile?.memberId],
-  );
-
-  const selfMemberId = selfProfile?.memberId ?? '';
-  const selfFloor = selfProfile?.floor ?? -1;
-  const firebaseUid = firebaseUser?.uid ?? '';
-
-  // Load user's own floor once logged in
-  useEffect(() => {
-    if (!selfMemberId || !backendMode || selfFloor < 0) return;
-    if (backendMode === 'firebase') {
-      void loadFloor(selfFloor);
-    }
-  }, [selfMemberId, selfFloor, backendMode, loadFloor]);
-
-  // Subscribe to rooms (Firebase onSnapshot OR Preview BroadcastChannel)
-  useEffect(() => {
-    if (!selfMemberId || !backendMode) return;
-
-    if (backendMode === 'preview') {
-      refreshPreviewSnapshot(selfMemberId);
-      const unsub = subscribePreviewSync(() => {
-        refreshPreviewSnapshot(selfMemberId);
-      });
-      return unsub;
-    }
-
-    if (!firebaseUid) return;
-    const unsub = subscribeUserRooms(
-      firebaseUid,
-      (liveRooms) => {
-        setRooms(liveRooms);
-        // Fetch any missing participant floors (1 read per floor, cached) so seen avatars always render!
-        const floorsNeeded = new Set<number>();
-        for (const r of liveRooms) {
-          for (const slotId of r.participantIds) {
-            const parsed = parseSlotId(slotId);
-            if (parsed && !loadedFloorsRef.current.has(parsed.floor)) {
-              floorsNeeded.add(parsed.floor);
-            }
-          }
-        }
-        for (const f of floorsNeeded) {
-          void loadFloor(f);
-        }
-      },
-      (err) => {
-        setChatError(
-          isQuotaExceededError(err)
-            ? 'Daily Firebase read quota exceeded.'
-            : 'Connection error while syncing conversations.',
-        );
-      },
-    );
-    return () => unsub();
-  }, [backendMode, firebaseUid, selfMemberId, loadFloor, refreshPreviewSnapshot]);
-
-  // Subscribe to messages for ONLY the currently open room (1 rolling doc = minimal reads!)
-  useEffect(() => {
-    if (!activeRoomId || !selfMemberId || !backendMode) {
-      setMessages([]);
-      return;
-    }
-
-    if (backendMode === 'preview') {
-      const syncMessages = () => {
-        const st = loadPreviewState();
-        setMessages(st.messages[activeRoomId] ?? []);
-      };
-      syncMessages();
-      const unsub = subscribePreviewSync(syncMessages);
-      return unsub;
-    }
-
-    if (!firebaseUid) return;
-    const unsub = subscribeRoomMessages(
-      activeRoomId,
-      (liveMessages) => {
-        setMessages(liveMessages);
-      },
-      (err) => {
-        setChatError(
-          isQuotaExceededError(err)
-            ? 'Daily Firebase read quota exceeded.'
-            : 'Could not sync messages for this room.',
-        );
-      },
-    );
-    return () => unsub();
-  }, [activeRoomId, backendMode, firebaseUid, selfMemberId]);
-
-  // Debounced, non-redundant read receipt update (skips write if already seen!)
-  const activeRoom = useMemo(
-    () => rooms.find((r) => r.roomId === activeRoomId) ?? null,
-    [rooms, activeRoomId],
-  );
-
-  useEffect(() => {
-    if (!activeRoom || !selfProfile || messages.length === 0) return;
-    const latestMsgTs = messages[messages.length - 1].ts;
-    const myLastSeen = activeRoom.readBy[selfProfile.memberId] ?? 0;
-    if (myLastSeen >= latestMsgTs) return;
-
-    if (readDebounceRef.current) {
-      window.clearTimeout(readDebounceRef.current);
-    }
-    readDebounceRef.current = window.setTimeout(() => {
-      if (backendMode === 'preview') {
-        previewMarkRead(activeRoom.roomId, selfProfile.memberId, latestMsgTs);
-        refreshPreviewSnapshot(selfProfile.memberId);
-      } else if (backendMode === 'firebase') {
-        void markRoomRead(activeRoom.roomId, selfProfile.memberId, latestMsgTs).catch(() => {
-          // Non-fatal; retried on next view
-        });
-      }
-    }, 450);
-
+    })();
     return () => {
-      if (readDebounceRef.current) {
-        window.clearTimeout(readDebounceRef.current);
-      }
+      active = false;
     };
-  }, [activeRoom, messages, selfProfile, backendMode, refreshPreviewSnapshot]);
+  }, [loadFullSync]);
 
-  // Unread badge count across rooms
-  const unreadRoomCount = useMemo(() => {
-    if (!selfProfile) return 0;
-    const now = Date.now();
-    return rooms.filter(
-      (r) => r.roomId !== activeRoomId && isRoomUnread(r, selfProfile.memberId, now),
-    ).length;
-  }, [rooms, activeRoomId, selfProfile]);
-
-  // Auth & profile handlers
-  const handleGoogleSignIn = async () => {
-    setAuthBusy(true);
-    setAuthError('');
-    try {
-      localStorage.removeItem(PREVIEW_SESSION_KEY);
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      const code = (err as { code?: string })?.code ?? '';
-      if (code === 'auth/popup-closed-by-user') {
-        setAuthError('Sign-in popup was closed. Please try again.');
-      } else {
-        setAuthError('Google sign-in could not complete. Try preview mode or retry.');
-      }
-    } finally {
-      setAuthBusy(false);
+  const handleServerEvent = useCallback((event: ServerEvent) => {
+    switch (event.type) {
+      case 'auth:ok':
+      case 'presence:update':
+        setOnlineUserIds(event.onlineUserIds);
+        break;
+      case 'user:joined':
+        setUsers((prev) =>
+          prev.some((u) => u.id === event.user.id)
+            ? prev.map((u) => (u.id === event.user.id ? event.user : u))
+            : [...prev, event.user],
+        );
+        break;
+      case 'user:updated':
+        setUsers((prev) =>
+          prev.some((u) => u.id === event.user.id)
+            ? prev.map((u) => (u.id === event.user.id ? event.user : u))
+            : [...prev, event.user],
+        );
+        setSelf((prev) => (prev?.id === event.user.id ? event.user : prev));
+        break;
+      case 'room:updated':
+        setRooms((prev) => {
+          const exists = prev.some((r) => r.roomId === event.room.roomId);
+          return exists
+            ? prev.map((r) => (r.roomId === event.room.roomId ? event.room : r))
+            : [event.room, ...prev];
+        });
+        break;
+      case 'message:new':
+        setRooms((prev) => {
+          const exists = prev.some((r) => r.roomId === event.room.roomId);
+          return exists
+            ? prev.map((r) => (r.roomId === event.room.roomId ? event.room : r))
+            : [event.room, ...prev];
+        });
+        setMessagesByRoom((prev) => {
+          const list = prev[event.roomId] ?? [];
+          if (list.some((m) => m.id === event.message.id)) return prev;
+          return { ...prev, [event.roomId]: [...list, event.message] };
+        });
+        break;
+      case 'room:read':
+        setRooms((prev) =>
+          prev.map((r) => {
+            if (r.roomId !== event.roomId) return r;
+            const prevSeen = r.readBy[event.userId] ?? 0;
+            if (event.seenAtMs <= prevSeen) return r;
+            return { ...r, readBy: { ...r.readBy, [event.userId]: event.seenAtMs } };
+          }),
+        );
+        break;
+      case 'room:cleared':
+        setMessagesByRoom((prev) => ({ ...prev, [event.roomId]: [] }));
+        setRooms((prev) => prev.map((r) => (r.roomId === event.roomId ? event.room : r)));
+        break;
+      case 'room:deleted':
+        setRooms((prev) => prev.filter((r) => r.roomId !== event.roomId));
+        setMessagesByRoom((prev) => {
+          const next = { ...prev };
+          delete next[event.roomId];
+          return next;
+        });
+        setActiveRoomId((prev) => (prev === event.roomId ? null : prev));
+        break;
+      case 'status:new':
+        setStatuses((prev) =>
+          prev.some((s) => s.id === event.status.id) ? prev : [event.status, ...prev],
+        );
+        break;
+      case 'status:viewed':
+        setStatuses((prev) =>
+          prev.map((s) =>
+            s.id === event.statusId && !s.viewerIds.includes(event.viewerId)
+              ? { ...s, viewerIds: [...s.viewerIds, event.viewerId] }
+              : s,
+          ),
+        );
+        break;
+      case 'status:deleted':
+        setStatuses((prev) => prev.filter((s) => s.id !== event.statusId));
+        break;
+      default:
+        break;
     }
+  }, []);
+
+  useEffect(() => {
+    if (!self) return;
+    return connectSocket(handleServerEvent);
+  }, [self?.id, handleServerEvent]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleAuthenticated = async (user: PadminiUser, sessionToken?: string) => {
+    if (sessionToken) {
+      setSessionToken(sessionToken);
+    }
+    setSelf(user);
+    await loadFullSync();
   };
 
-  const handleSubmitFirebaseProfile = async (data: {
-    name: string;
-    role: WorkRole;
-    table: number;
-    avatar: string;
-  }) => {
-    if (!firebaseUser) return;
-    setAuthBusy(true);
-    setAuthError('');
-    try {
-      const saved = await saveUserProfileToFirestore({
-        uid: firebaseUser.uid,
-        name: data.name,
-        role: data.role,
-        table: data.table,
-        avatar: data.avatar,
-        previousProfile: selfProfile,
-      });
-      setSelfProfile(saved);
-      setSelectedFloor(saved.floor);
-      loadedFloorsRef.current.delete(saved.floor);
-      await loadFloor(saved.floor, true);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to save profile.';
-      setAuthError(
-        msg.startsWith('SLOT_OCCUPIED:')
-          ? `That role/table is already taken by ${msg.split(':')[1] || 'another member'}.`
-          : msg,
-      );
-      throw err;
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleCreatePreviewAccount = (data: {
-    name: string;
-    role: WorkRole;
-    table: number;
-    avatar: string;
-  }) => {
-    const saved = previewSaveProfile({
-      name: data.name,
-      role: data.role,
-      table: data.table,
-      avatar: data.avatar || SAMPLE_AVATARS.priya,
-      previousProfile: null,
-      isCreateMode: true,
-    });
-    localStorage.setItem(PREVIEW_SESSION_KEY, saved.memberId);
-    setBackendMode('preview');
-    setSelfProfile(saved);
-    setSelectedFloor(saved.floor);
-    refreshPreviewSnapshot(saved.memberId);
-    if (window.innerWidth >= 768) {
-      setActiveRoomId('grp_padmini_core');
-    }
-  };
-
-  const handleLoginPreviewAccount = (member: MemberEntry) => {
-    localStorage.setItem(PREVIEW_SESSION_KEY, member.memberId);
-    setBackendMode('preview');
-    setSelfProfile(member);
-    setSelectedFloor(member.floor);
-    refreshPreviewSnapshot(member.memberId);
-    if (window.innerWidth >= 768) {
-      setActiveRoomId('grp_padmini_core');
-    }
-  };
-
-  const handleSaveProfileInMemberView = async (data: {
-    name: string;
-    role: WorkRole;
-    table: number;
-    avatar: string;
-  }) => {
-    if (!selfProfile) return;
-    if (backendMode === 'preview') {
-      const saved = previewSaveProfile({
-        ...data,
-        previousProfile: selfProfile,
-      });
-      localStorage.setItem(PREVIEW_SESSION_KEY, saved.memberId);
-      setSelfProfile(saved);
-      setSelectedFloor(saved.floor);
-      refreshPreviewSnapshot(saved.memberId);
-      return;
-    }
-    await handleSubmitFirebaseProfile(data);
-  };
-
-  const handleSignOut = async () => {
-    if (backendMode === 'firebase' && firebaseUser) {
-      await signOut(auth);
-    }
-    localStorage.removeItem(PREVIEW_SESSION_KEY);
-    setBackendMode(null);
-    setSelfProfile(null);
-    setActiveRoomId(null);
+  const handleLogout = async () => {
+    await logout();
+    setSelf(null);
+    setUsers([]);
     setRooms([]);
-    setMessages([]);
-    loadedFloorsRef.current.clear();
+    setMessagesByRoom({});
+    setStatuses([]);
+    setOnlineUserIds([]);
+    setActiveRoomId(null);
+    setActiveTab('chats');
   };
 
-  // Messaging handlers
-  const handleStartDm = async (member: MemberEntry) => {
-    if (!selfProfile) return;
-    setChatError('');
-    try {
-      const room =
-        backendMode === 'preview'
-          ? previewCreateOrOpenDm(selfProfile, member)
-          : await createOrOpenDmRoom(selfProfile, member);
-      if (backendMode === 'preview') {
-        refreshPreviewSnapshot(selfProfile.memberId);
-      }
-      setActiveRoomId(room.roomId);
-      setMode('chat');
-    } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'Unable to open direct chat.');
-    }
+  const handleOpenDm = async (otherUserId: string) => {
+    const res = await openDm(otherUserId);
+    setRooms((prev) => {
+      const exists = prev.some((r) => r.roomId === res.room.roomId);
+      return exists
+        ? prev.map((r) => (r.roomId === res.room.roomId ? res.room : r))
+        : [res.room, ...prev];
+    });
+    setMessagesByRoom((prev) => ({
+      ...prev,
+      [res.room.roomId]: res.messages,
+    }));
+    setActiveTab('chats');
+    setActiveRoomId(res.room.roomId);
   };
 
-  const handleCreateGroup = async (title: string, selectedMembers: MemberEntry[]) => {
-    if (!selfProfile) return;
-    setChatError('');
-    const room =
-      backendMode === 'preview'
-        ? previewCreateGroup(selfProfile, title, selectedMembers)
-        : await createGroupRoom(selfProfile, title, selectedMembers);
-    if (backendMode === 'preview') {
-      refreshPreviewSnapshot(selfProfile.memberId);
-    }
-    setActiveRoomId(room.roomId);
-    setMode('chat');
+  const handleCreateGroup = async (title: string, participantIds: string[]) => {
+    const res = await createGroup(title, participantIds);
+    setRooms((prev) =>
+      prev.some((r) => r.roomId === res.room.roomId) ? prev : [res.room, ...prev],
+    );
+    setMessagesByRoom((prev) => ({ ...prev, [res.room.roomId]: res.messages }));
+    setActiveTab('chats');
+    setActiveRoomId(res.room.roomId);
   };
 
-  const handleSendMessage = async (text: string) => {
-    if (!activeRoom || !selfProfile) return;
-    setSending(true);
-    setChatError('');
-    try {
-      if (backendMode === 'preview') {
-        previewSendMessage(activeRoom.roomId, selfProfile, text);
-        const st = loadPreviewState();
-        setMessages(st.messages[activeRoom.roomId] ?? []);
-        refreshPreviewSnapshot(selfProfile.memberId);
-      } else {
-        await sendRoomMessage(activeRoom, selfProfile, text, messages);
-      }
-    } finally {
-      setSending(false);
-    }
+  const handleSendMessage = async (roomId: string, text: string) => {
+    const res = await sendMessage(roomId, text);
+    setRooms((prev) => prev.map((r) => (r.roomId === roomId ? res.room : r)));
+    setMessagesByRoom((prev) => {
+      const list = prev[roomId] ?? [];
+      if (list.some((m) => m.id === res.message.id)) return prev;
+      return { ...prev, [roomId]: [...list, res.message] };
+    });
   };
 
-  const handleClearRoom = async () => {
-    if (!activeRoom || !selfProfile) return;
-    if (backendMode === 'preview') {
-      previewClearMessages(activeRoom.roomId);
-      setMessages([]);
-      refreshPreviewSnapshot(selfProfile.memberId);
-    } else {
-      await clearRoomMessages(activeRoom, selfProfile);
-    }
+  const handleUploadAttachment = async (
+    roomId: string,
+    payload: { name: string; mimeType: string; dataBase64: string; caption?: string },
+  ) => {
+    const res = await uploadAttachment(roomId, payload);
+    setRooms((prev) => prev.map((r) => (r.roomId === roomId ? res.room : r)));
+    setMessagesByRoom((prev) => {
+      const list = prev[roomId] ?? [];
+      if (list.some((m) => m.id === res.message.id)) return prev;
+      return { ...prev, [roomId]: [...list, res.message] };
+    });
+  };
+
+  const handleMarkRead = useCallback((roomId: string, seenAtMs: number) => {
+    void markRoomRead(roomId, seenAtMs).catch(() => {});
+  }, []);
+
+  const handleClearRoom = async (roomId: string) => {
+    const res = await clearRoom(roomId);
+    setMessagesByRoom((prev) => ({ ...prev, [roomId]: [] }));
+    setRooms((prev) => prev.map((r) => (r.roomId === roomId ? res.room : r)));
+  };
+
+  const handleAddGroupMember = async (roomId: string, userId: string) => {
+    const res = await addGroupMember(roomId, userId);
+    setRooms((prev) => prev.map((r) => (r.roomId === roomId ? res.room : r)));
   };
 
   const handleDeleteGroup = async (roomId: string) => {
-    if (backendMode === 'preview') {
-      previewDeleteGroup(roomId);
-      refreshPreviewSnapshot(selfProfile?.memberId);
-    } else {
-      await deleteGroupRoom(roomId);
-    }
-    setActiveRoomId(null);
+    await deleteGroup(roomId);
+    setRooms((prev) => prev.filter((r) => r.roomId !== roomId));
+    setActiveRoomId((prev) => (prev === roomId ? null : prev));
   };
 
-  const handleAddMemberToGroup = async (room: ChatRoom, member: MemberEntry) => {
-    if (backendMode === 'preview') {
-      previewAddMemberToGroup(room.roomId, member);
-      refreshPreviewSnapshot(selfProfile?.memberId);
-    } else {
-      await addMemberToGroup(room, member);
-    }
+  const handlePostStatus = async (payload: {
+    kind: 'text' | 'image';
+    text?: string;
+    bgColor?: string;
+    imageUrl?: string;
+  }) => {
+    const res = await postStatus(payload);
+    setStatuses((prev) =>
+      prev.some((s) => s.id === res.status.id) ? prev : [res.status, ...prev],
+    );
   };
 
-  // Loading gate while checking auth state
-  if (!authReady) {
+  const handleViewStatus = useCallback(async (statusId: string) => {
+    try {
+      const res = await viewStatus(statusId);
+      setStatuses((prev) => prev.map((s) => (s.id === statusId ? res.status : s)));
+    } catch {
+      // Ignore transient view receipt errors
+    }
+  }, []);
+
+  const handleDeleteStatus = async (statusId: string) => {
+    await deleteStatus(statusId);
+    setStatuses((prev) => prev.filter((s) => s.id !== statusId));
+  };
+
+  const handleSaveProfile = async (payload: { name: string; avatar: string; about: string }) => {
+    const res = await updateProfile(payload);
+    setSelf(res.user);
+    setUsers((prev) => prev.map((u) => (u.id === res.user.id ? res.user : u)));
+  };
+
+  const unreadChatCount = useMemo(() => {
+    if (!self) return 0;
+    return rooms.filter((r) => isRoomUnread(r, self.id)).length;
+  }, [rooms, self]);
+
+  const unviewedStatusCount = useMemo(() => {
+    if (!self) return 0;
+    const uniqueUsers = new Set<string>();
+    for (const s of statuses) {
+      if (s.userId !== self.id && !s.viewerIds.includes(self.id)) {
+        uniqueUsers.add(s.userId);
+      }
+    }
+    return uniqueUsers.size;
+  }, [statuses, self]);
+
+  if (booting) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F4F2EE]">
-        <div className="flex items-center gap-3 rounded-lg border border-[#E0DFDC] bg-white px-5 py-4">
-          <div className="flex h-8 w-8 items-center justify-center rounded-[4px] bg-[#0A66C2] text-base font-bold text-white">
-            P
-          </div>
-          <span className="text-sm font-medium text-[#5E5E5E]">Loading Padmini Chat…</span>
+      <div className="fixed inset-0 flex items-center justify-center bg-[#F0F2F5]">
+        <div className="flex flex-col items-center gap-3 text-[#008069]">
+          <Loader2 className="h-8 w-8 animate-spin" aria-hidden="true" />
+          <p className="text-[14px] font-medium text-[#54656F]">Loading Padmini Chat…</p>
         </div>
       </div>
     );
   }
 
-  // Login / Floor+Table setup screen
-  if (!selfProfile || !backendMode) {
-    return (
-      <LoginScreen
-        authMode={firebaseUser ? 'setup_profile' : 'unauthenticated'}
-        googleDisplayName={firebaseUser?.displayName ?? ''}
-        googleEmail={firebaseUser?.email ?? ''}
-        existingSlotMembers={loadPreviewState().members}
-        onGoogleSignIn={handleGoogleSignIn}
-        onSubmitProfile={handleSubmitFirebaseProfile}
-        onCreatePreviewAccount={handleCreatePreviewAccount}
-        onLoginPreviewAccount={handleLoginPreviewAccount}
-        onSignOut={() => void handleSignOut()}
-        busy={authBusy}
-        error={authError}
-      />
-    );
+  if (!self) {
+    return <LoginScreen onAuthenticated={handleAuthenticated} />;
   }
 
-  // On mobile, hide bottom nav inside an open conversation thread to maximize keyboard/message space
-  const hideMobileBottomNav = mode === 'chat' && Boolean(activeRoomId);
+  const hideMobileChrome = activeTab === 'chats' && Boolean(activeRoomId);
+  const navTabs = [
+    { id: 'chats' as const, label: 'Chats', icon: MessageCircle, badge: unreadChatCount },
+    { id: 'status' as const, label: 'Status', icon: CircleDashed, badge: unviewedStatusCount },
+    { id: 'people' as const, label: 'People', icon: Users, badge: 0 },
+    { id: 'profile' as const, label: 'Profile', icon: UserCircle2, badge: 0 },
+  ];
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F4F2EE]">
-      {/* LinkedIn Top Navigation Bar (compact 46px on mobile, 52px on desktop) */}
-      <header className="sticky top-0 z-30 border-b border-[#E0DFDC] bg-white">
-        <div className="mx-auto flex h-[46px] max-w-[1128px] items-center justify-between gap-2 px-3 sm:h-[52px] sm:gap-4 sm:px-6">
-          {/* Zone 1: Brand wordmark */}
-          <button
-            type="button"
-            onClick={() => {
-              setMode('chat');
-              if (window.innerWidth < 768) setActiveRoomId(null);
-            }}
-            className="flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A66C2] sm:gap-2"
-          >
-            <span className="flex h-7 w-7 items-center justify-center rounded-[4px] bg-[#0A66C2] text-base font-bold leading-none text-white sm:h-8 sm:w-8 sm:text-lg">
-              P
-            </span>
-            <span className="text-[15px] font-bold tracking-tight text-[#191919] sm:text-[17px]">
-              Padmini Chat
-            </span>
-          </button>
+    <div className="fixed inset-0 flex h-[100dvh] w-full flex-col overflow-hidden bg-[#F0F2F5]">
+      {/* Solid NO-BLUR Top Navigation Bar extending cleanly into iPhone safe area */}
+      <header
+        className={`${
+          hideMobileChrome ? 'hidden md:flex' : 'flex'
+        } shrink-0 items-center justify-between bg-[#008069] px-3.5 pb-2.5 text-white sm:px-5 md:pb-3`}
+        style={{ paddingTop: 'calc(env(safe-area-inset-top) + 10px)' }}
+      >
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-full bg-white/15">
+            <MessageCircle className="h-4.5 w-4.5" aria-hidden="true" />
+          </div>
+          <span className="text-[17px] font-semibold tracking-tight">Padmini Chat</span>
+        </div>
 
-          {/* Zone 2: Desktop Mode Switcher (Chat & Member) */}
-          <nav className="hidden h-full items-center gap-2 md:flex" aria-label="Primary navigation">
-            <button
-              type="button"
-              onClick={() => setMode('chat')}
-              aria-current={mode === 'chat' ? 'page' : undefined}
-              className={`relative flex h-full min-w-[88px] flex-col items-center justify-center gap-0.5 px-4 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                mode === 'chat' ? 'text-[#191919]' : 'text-[#5E5E5E] hover:text-[#191919]'
-              }`}
-            >
-              <span className="relative">
-                <MessageSquare
-                  className="h-5 w-5"
-                  fill={mode === 'chat' ? 'currentColor' : 'none'}
-                  aria-hidden="true"
-                />
-                {unreadRoomCount > 0 && (
-                  <span className="absolute -top-1 -right-2 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#B24020] px-1 text-[10px] font-bold text-white tabular-nums">
-                    {unreadRoomCount}
+        {/* Desktop 4-Tab Bar */}
+        <nav className="hidden items-center gap-1 md:flex" aria-label="Main navigation">
+          {navTabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`relative inline-flex h-9 items-center gap-2 rounded-full px-4 text-[13px] font-semibold transition-colors ${
+                  active ? 'bg-white text-[#008069]' : 'text-white hover:bg-white/15'
+                }`}
+              >
+                <Icon className="h-4 w-4" aria-hidden="true" />
+                {tab.label}
+                {tab.badge > 0 && (
+                  <span
+                    className={`flex h-4.5 min-w-[18px] items-center justify-center rounded-full px-1 text-[10px] font-bold ${
+                      active ? 'bg-[#00A884] text-white' : 'bg-[#D9FDD3] text-[#005C4B]'
+                    }`}
+                  >
+                    {tab.badge}
                   </span>
                 )}
-              </span>
-              <span>Chat</span>
-              {mode === 'chat' && (
-                <span className="absolute right-0 bottom-0 left-0 h-[2px] bg-[#191919]" />
-              )}
-            </button>
+              </button>
+            );
+          })}
+        </nav>
 
-            <button
-              type="button"
-              onClick={() => setMode('member')}
-              aria-current={mode === 'member' ? 'page' : undefined}
-              className={`relative flex h-full min-w-[88px] flex-col items-center justify-center gap-0.5 px-4 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                mode === 'member' ? 'text-[#191919]' : 'text-[#5E5E5E] hover:text-[#191919]'
-              }`}
-            >
-              <Users
-                className="h-5 w-5"
-                fill={mode === 'member' ? 'currentColor' : 'none'}
-                aria-hidden="true"
-              />
-              <span>Member</span>
-              {mode === 'member' && (
-                <span className="absolute right-0 bottom-0 left-0 h-[2px] bg-[#191919]" />
-              )}
-            </button>
-          </nav>
-
-          {/* Zone 3: Active member shortcut & Sign out */}
-          <div className="flex items-center gap-1.5 shrink-0 sm:gap-2">
-            <button
-              type="button"
-              onClick={() => setMode('member')}
-              className="flex min-h-[34px] items-center gap-1.5 rounded-full p-0.5 transition-colors hover:bg-[#F4F2EE] whitespace-nowrap shrink-0 sm:min-h-[38px] sm:gap-2 sm:py-1 sm:pr-2.5 sm:pl-1"
-              aria-label={`Open profile for ${selfProfile.name}`}
-            >
-              <Avatar src={selfProfile.avatar} name={selfProfile.name} size="sm" className="h-7 w-7" />
-              <span className="hidden max-w-[140px] truncate text-xs font-semibold text-[#191919] sm:inline">
-                {selfProfile.name}
-              </span>
-              <span className="hidden text-xs text-[#5E5E5E] tabular-nums lg:inline">
-                {formatMemberLocation(selfProfile.role, selfProfile.table)}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleSignOut()}
-              aria-label="Sign out or switch account"
-              title="Switch Account or Sign Out"
-              className="flex h-8 w-8 items-center justify-center rounded-full text-[#5E5E5E] transition-colors hover:bg-[#F4F2EE] hover:text-[#191919] sm:h-9 sm:w-9"
-            >
-              <LogOut className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
+        <button
+          type="button"
+          onClick={() => setActiveTab('profile')}
+          className="flex items-center gap-2 rounded-full py-0.5 pl-0.5 pr-2 transition-colors hover:bg-white/15"
+          title="Open Profile"
+        >
+          <Avatar src={self.avatar} name={self.name} size="sm" className="border-white/50" />
+          <span className="hidden max-w-[120px] truncate text-[13px] font-medium sm:inline">
+            {self.name}
+          </span>
+        </button>
       </header>
 
-      {/* Main Content */}
-      <main className="min-h-0 flex-1">
-        {mode === 'chat' ? (
+      {/* Main Scroll-Isolated Stage */}
+      <main className="flex min-h-0 flex-1 overflow-hidden">
+        {activeTab === 'chats' && (
           <ChatView
-            self={selfProfile}
+            self={self}
+            users={users}
+            onlineUserIds={onlineUserIds}
             rooms={rooms}
+            messagesByRoom={messagesByRoom}
             activeRoomId={activeRoomId}
-            messages={messages}
-            memberMap={memberMap}
-            onSelectRoom={(id) => {
-              setChatError('');
-              setActiveRoomId(id);
-            }}
-            onSendMessage={handleSendMessage}
-            onClearRoom={handleClearRoom}
-            onDeleteGroup={handleDeleteGroup}
+            onSelectRoom={setActiveRoomId}
+            onOpenDm={handleOpenDm}
             onOpenNewGroup={() => setNewGroupOpen(true)}
-            onOpenMembersDirectory={() => setMode('member')}
-            onAddMemberToGroup={handleAddMemberToGroup}
-            allLoadedMembers={allLoadedMembers}
-            sending={sending}
-            chatError={chatError}
+            onSendMessage={handleSendMessage}
+            onUploadAttachment={handleUploadAttachment}
+            onMarkRead={handleMarkRead}
+            onClearRoom={handleClearRoom}
+            onAddGroupMember={handleAddGroupMember}
+            onDeleteGroup={handleDeleteGroup}
           />
-        ) : (
+        )}
+
+        {activeTab === 'status' && (
+          <StatusView
+            self={self}
+            users={users}
+            statuses={statuses}
+            onPostStatus={handlePostStatus}
+            onViewStatus={handleViewStatus}
+            onDeleteStatus={handleDeleteStatus}
+          />
+        )}
+
+        {activeTab === 'people' && (
           <MemberView
-            backendMode={backendMode}
-            self={selfProfile}
-            selectedFloor={selectedFloor}
-            membersByFloor={membersByFloor}
-            loadingFloor={loadingFloor}
-            onSelectFloor={(f, force) => void loadFloor(f, force)}
-            onSaveProfile={handleSaveProfileInMemberView}
-            onStartDm={handleStartDm}
+            self={self}
+            users={users}
+            onlineUserIds={onlineUserIds}
+            onMessageUser={handleOpenDm}
+          />
+        )}
+
+        {activeTab === 'profile' && (
+          <ProfileView
+            self={self}
+            onSaveProfile={handleSaveProfile}
+            onLogout={handleLogout}
           />
         )}
       </main>
 
-      {/* Mobile Bottom Tab Bar (sleek 50px, combined with 46px header = 11.4% of 844px) */}
-      {!hideMobileBottomNav && (
+      {/* Solid NO-BLUR Mobile 4-Tab Bottom Navigation (safe-area aware) */}
+      {!hideMobileChrome && (
         <nav
+          className="grid shrink-0 grid-cols-4 border-t border-[#E9EDEF] bg-white pt-1.5 md:hidden"
+          style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 6px)' }}
           aria-label="Mobile navigation"
-          className="fixed right-0 bottom-0 left-0 z-30 border-t border-[#E0DFDC] bg-white pb-safe md:hidden"
         >
-          <div className="grid h-[50px] grid-cols-2">
-            <button
-              type="button"
-              onClick={() => setMode('chat')}
-              aria-current={mode === 'chat' ? 'page' : undefined}
-              className={`relative flex flex-col items-center justify-center gap-0.5 text-[10.5px] font-medium transition-colors ${
-                mode === 'chat' ? 'text-[#0A66C2]' : 'text-[#5E5E5E]'
-              }`}
-            >
-              {mode === 'chat' && (
-                <span className="absolute top-0 right-8 left-8 h-[2px] bg-[#0A66C2]" />
-              )}
-              <span className="relative">
-                <MessageSquare
-                  className="h-[18px] w-[18px]"
-                  fill={mode === 'chat' ? 'currentColor' : 'none'}
-                  aria-hidden="true"
-                />
-                {unreadRoomCount > 0 && (
-                  <span className="absolute -top-1 -right-2 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-[#B24020] px-1 text-[9px] font-bold text-white tabular-nums">
-                    {unreadRoomCount}
-                  </span>
-                )}
-              </span>
-              <span>Chat</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setMode('member')}
-              aria-current={mode === 'member' ? 'page' : undefined}
-              className={`relative flex flex-col items-center justify-center gap-0.5 text-[10.5px] font-medium transition-colors ${
-                mode === 'member' ? 'text-[#0A66C2]' : 'text-[#5E5E5E]'
-              }`}
-            >
-              {mode === 'member' && (
-                <span className="absolute top-0 right-8 left-8 h-[2px] bg-[#0A66C2]" />
-              )}
-              <Users
-                className="h-[18px] w-[18px]"
-                fill={mode === 'member' ? 'currentColor' : 'none'}
-                aria-hidden="true"
-              />
-              <span>Member</span>
-            </button>
-          </div>
+          {navTabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors ${
+                  active ? 'text-[#008069]' : 'text-[#54656F]'
+                }`}
+              >
+                <span className="relative flex h-6 w-12 items-center justify-center rounded-full">
+                  {active && <span className="absolute inset-0 rounded-full bg-[#D9FDD3]" />}
+                  <Icon className="relative h-4.5 w-4.5" aria-hidden="true" />
+                  {tab.badge > 0 && (
+                    <span className="absolute -top-0.5 right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#00A884] px-1 text-[9px] font-bold text-white">
+                      {tab.badge}
+                    </span>
+                  )}
+                </span>
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
         </nav>
       )}
 
-      {/* Create New Group Modal */}
       <NewGroupModal
         isOpen={newGroupOpen}
-        self={selfProfile}
-        membersByFloor={membersByFloor}
-        loadingFloor={loadingFloor}
-        onSelectFloor={(f) => void loadFloor(f)}
+        users={users}
+        selfId={self.id}
         onClose={() => setNewGroupOpen(false)}
         onCreate={handleCreateGroup}
       />
@@ -795,7 +493,7 @@ function AppShell() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <AppShell />
+      <PadminiApp />
     </ErrorBoundary>
   );
 }

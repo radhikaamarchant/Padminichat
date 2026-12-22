@@ -236,7 +236,7 @@ export function ImageCropModal({ isOpen, initialImage = '', onClose, onSave }: I
                   onClick={() => fileInputRef.current?.click()}
                   className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[#F4F2EE] text-[#5E5E5E] transition-colors hover:bg-[#EBE9E4]"
                 >
-                  <Upload className="h-7 w-7 text-[#0A66C2] sm:h-8 sm:w-8" aria-hidden="true" />
+                  <Upload className="h-7 w-7 text-[#008069] sm:h-8 sm:w-8" aria-hidden="true" />
                   <span className="text-sm font-semibold text-[#191919]">Choose a Photo</span>
                   <span className="text-xs text-[#5E5E5E]">Drag, zoom & rotate to fit</span>
                 </button>
@@ -266,7 +266,7 @@ export function ImageCropModal({ isOpen, initialImage = '', onClose, onSave }: I
                 value={zoom}
                 disabled={!imageSrc}
                 onChange={(e) => handleZoomChange(Number(e.target.value))}
-                className="h-1.5 flex-1 cursor-pointer accent-[#0A66C2] disabled:opacity-40"
+                className="h-1.5 flex-1 cursor-pointer accent-[#008069] disabled:opacity-40"
               />
               <ZoomIn className="h-4 w-4 shrink-0 text-[#5E5E5E]" aria-hidden="true" />
               <span className="w-9 text-right text-[11px] font-medium text-[#5E5E5E] tabular-nums sm:w-10 sm:text-xs">
@@ -288,7 +288,7 @@ export function ImageCropModal({ isOpen, initialImage = '', onClose, onSave }: I
                 onClick={() => fileInputRef.current?.click()}
                 className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-[#E0DFDC] px-3 text-xs font-medium text-[#191919] transition-colors hover:bg-[#F4F2EE] whitespace-nowrap shrink-0 sm:min-h-[38px] sm:px-4 sm:text-sm"
               >
-                <Upload className="h-3.5 w-3.5 text-[#0A66C2] sm:h-4 sm:w-4" aria-hidden="true" />
+                <Upload className="h-3.5 w-3.5 text-[#008069] sm:h-4 sm:w-4" aria-hidden="true" />
                 {imageSrc ? 'Change Photo' : 'Upload Photo'}
               </button>
 
@@ -298,7 +298,7 @@ export function ImageCropModal({ isOpen, initialImage = '', onClose, onSave }: I
                 disabled={!imageSrc}
                 className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-[#E0DFDC] px-3 text-xs font-medium text-[#191919] transition-colors hover:bg-[#F4F2EE] disabled:opacity-40 whitespace-nowrap shrink-0 sm:min-h-[38px] sm:px-4 sm:text-sm"
               >
-                <RotateCw className="h-3.5 w-3.5 text-[#0A66C2] sm:h-4 sm:w-4" aria-hidden="true" />
+                <RotateCw className="h-3.5 w-3.5 text-[#008069] sm:h-4 sm:w-4" aria-hidden="true" />
                 Rotate 90°
               </button>
             </div>
@@ -323,7 +323,7 @@ export function ImageCropModal({ isOpen, initialImage = '', onClose, onSave }: I
             type="button"
             onClick={handleSaveCrop}
             disabled={!imageSrc}
-            className="min-h-[36px] rounded-full bg-[#0A66C2] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#004182] disabled:bg-[#B8CBE0] sm:min-h-[40px] sm:px-5 sm:text-sm"
+            className="min-h-[36px] rounded-full bg-[#008069] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#006654] disabled:bg-[#9DC7BF] sm:min-h-[40px] sm:px-5 sm:text-sm"
           >
             Save Photo
           </button>

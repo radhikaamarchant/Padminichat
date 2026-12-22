@@ -1,172 +1,101 @@
-import type { ChatMessage, ChatRoom, MemberEntry, SeenReceiptInfo, WorkRole } from '../types';
+import type { ChatAttachment, ChatMessage, ChatRoom, PadminiUser, SeenReceiptInfo } from '../types';
 
-// Constants synchronized verbatim with firebase-blueprint.json & firestore.rules
-export const WORK_ROLES: WorkRole[] = ['founder', 'ceo', 'hr', 'manager', 'employee'];
-export const EXECUTIVE_ROLES: WorkRole[] = ['founder', 'ceo', 'hr'];
-
-export const ROLE_LABELS: Record<WorkRole, string> = {
-  founder: 'Founder',
-  ceo: 'CEO',
-  hr: 'HR',
-  manager: 'Manager',
-  employee: 'Employee',
-};
-
-// Maps each WorkRole to a single sharded Firestore directory document (floor_0 .. floor_4)
-// so Spark-plan reads remain 1 read per role directory.
-export const ROLE_SHARD_INDEX: Record<WorkRole, number> = {
-  founder: 0,
-  ceo: 1,
-  hr: 2,
-  manager: 3,
-  employee: 4,
-};
-
-export const SHARD_TO_ROLE: Record<number, WorkRole> = {
-  0: 'founder',
-  1: 'ceo',
-  2: 'hr',
-  3: 'manager',
-  4: 'employee',
-};
-
-export const MIN_FLOOR = 0;
-export const MAX_FLOOR = 10;
-export const MIN_TABLE = 1;
-export const MAX_TABLE = 100;
-export const FLOORS: number[] = [0, 1, 2, 3, 4];
-export const TABLES: number[] = Array.from({ length: MAX_TABLE }, (_, i) => i + 1);
-
+export const PHONE_REGEX = /^[6-9]\d{9}$/;
 export const NAME_MIN_LENGTH = 2;
 export const NAME_MAX_LENGTH = 60;
 export const GROUP_TITLE_MAX_LENGTH = 80;
-export const MESSAGE_MAX_LENGTH = 1000;
-export const PREVIEW_MAX_LENGTH = 160;
-export const AVATAR_MAX_LENGTH = 32000;
-export const MAX_ACTIVE_MESSAGES = 60;
-export const MAX_PARTICIPANTS = 50;
+export const MESSAGE_MAX_LENGTH = 2000;
+export const STATUS_TEXT_MAX_LENGTH = 220;
+export const ABOUT_MAX_LENGTH = 100;
+export const AVATAR_MAX_LENGTH = 60000;
+export const STATUS_IMAGE_MAX_LENGTH = 220000;
+export const FILE_UPLOAD_MAX_BYTES = 10 * 1024 * 1024; // 10 MB
 
-// 10-minute ephemeral message lifetime (600,000 ms)
-export const MESSAGE_TTL_MS = 10 * 60 * 1000;
+export const STATUS_BG_COLORS = [
+  '#008069',
+  '#005C4B',
+  '#128C7E',
+  '#1D4ED8',
+  '#6D28D9',
+  '#BE185D',
+  '#B45309',
+  '#1F2937',
+];
 
-export const SLOT_ID_REGEX =
-  /^(WORK_(FOUNDER|CEO|HR)|WORK_(MANAGER|EMPLOYEE)_T([1-9]|[1-9][0-9]|100)|F([0-9]|10)_T([1-9]|[1-9][0-9]|100))$/;
-export const ROOM_ID_REGEX = /^[a-zA-Z0-9_\-]{4,64}$/;
+export const ALLOWED_ATTACHMENT_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+  'text/plain',
+  'text/csv',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/zip',
+]);
 
-export function isWorkRole(value: string): value is WorkRole {
-  return WORK_ROLES.includes(value as WorkRole);
+export function sanitizeFileName(raw: string): string {
+  const base = raw.split(/[/\\]/).pop() ?? 'file';
+  const cleaned = base
+    .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'file';
+  return cleaned.length <= 120 ? cleaned : cleaned.slice(0, 120);
 }
 
-export function isExecutiveRole(role: WorkRole): boolean {
-  return role === 'founder' || role === 'ceo' || role === 'hr';
+export function classifyAttachmentKind(mimeType: string, filename: string): 'image' | 'pdf' | 'file' {
+  const mime = mimeType.toLowerCase();
+  if (mime.startsWith('image/')) return 'image';
+  if (mime === 'application/pdf' || filename.toLowerCase().endsWith('.pdf')) return 'pdf';
+  return 'file';
 }
 
-export function roleRequiresTable(role: WorkRole): boolean {
-  return !isExecutiveRole(role);
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function getRoleShardIndex(role: WorkRole): number {
-  return ROLE_SHARD_INDEX[role];
-}
-
-export function formatRoleLabel(role: WorkRole): string {
-  return ROLE_LABELS[role] ?? 'Employee';
-}
-
-export function formatFloorLabel(floor: number): string {
-  const role = SHARD_TO_ROLE[floor];
-  return role ? formatRoleLabel(role) : floor === 0 ? 'G' : String(floor);
-}
-
-export function formatFloorFull(floor: number): string {
-  const role = SHARD_TO_ROLE[floor];
-  return role ? formatRoleLabel(role) : floor === 0 ? 'G Floor' : `Floor ${floor}`;
-}
-
-export function formatMemberLocation(roleOrFloor: WorkRole | number, table: number): string {
-  if (typeof roleOrFloor === 'string') {
-    if (isExecutiveRole(roleOrFloor) || table <= 0) {
-      return formatRoleLabel(roleOrFloor);
-    }
-    return `${formatRoleLabel(roleOrFloor)} · T${table}`;
+export function formatAttachmentPreview(attachment: ChatAttachment, caption = ''): string {
+  const trimmed = caption.trim();
+  if (attachment.kind === 'image') {
+    return trimmed ? `Photo · ${truncatePreview(trimmed, 80)}` : 'Photo';
   }
-  const role = SHARD_TO_ROLE[roleOrFloor];
-  if (role) {
-    return isExecutiveRole(role) || table <= 0
-      ? formatRoleLabel(role)
-      : `${formatRoleLabel(role)} · T${table}`;
+  if (attachment.kind === 'pdf') {
+    return `PDF · ${truncatePreview(attachment.name, 80)}`;
   }
-  return `${formatFloorLabel(roleOrFloor)} · T${table}`;
+  return `File · ${truncatePreview(attachment.name, 80)}`;
 }
 
-export function formatMemberLocationLong(roleOrFloor: WorkRole | number, table: number): string {
-  if (typeof roleOrFloor === 'string') {
-    if (isExecutiveRole(roleOrFloor) || table <= 0) {
-      return formatRoleLabel(roleOrFloor);
-    }
-    return `${formatRoleLabel(roleOrFloor)} · Table ${table}`;
+export function formatPhone(phone: string): string {
+  const digits = phone.replace(/\D/g, '');
+  if (digits.length === 10) {
+    return `${digits.slice(0, 5)} ${digits.slice(5)}`;
   }
-  const role = SHARD_TO_ROLE[roleOrFloor];
-  if (role) {
-    return isExecutiveRole(role) || table <= 0
-      ? formatRoleLabel(role)
-      : `${formatRoleLabel(role)} · Table ${table}`;
-  }
-  return `${formatFloorFull(roleOrFloor)} · Table ${table}`;
+  return phone;
 }
 
-export function makeWorkSlotId(role: WorkRole, table: number): string {
-  if (isExecutiveRole(role)) {
-    return `WORK_${role.toUpperCase()}`;
-  }
-  return `WORK_${role.toUpperCase()}_T${table}`;
+export function normalizeDigits(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, 10);
 }
 
-export function makeSlotId(floor: number, table: number): string {
-  const role = SHARD_TO_ROLE[floor];
-  if (role) return makeWorkSlotId(role, table);
-  return `F${floor}_T${table}`;
+export function isValidPhone(phone: string): boolean {
+  return PHONE_REGEX.test(phone.trim());
 }
 
-export function parseSlotId(slotId: string): { role: WorkRole; floor: number; table: number } | null {
-  if (!SLOT_ID_REGEX.test(slotId)) return null;
-
-  const execMatch = /^WORK_(FOUNDER|CEO|HR)$/.exec(slotId);
-  if (execMatch) {
-    const role = execMatch[1].toLowerCase() as WorkRole;
-    return { role, floor: ROLE_SHARD_INDEX[role], table: 0 };
-  }
-
-  const staffMatch = /^WORK_(MANAGER|EMPLOYEE)_T(\d+)$/.exec(slotId);
-  if (staffMatch) {
-    const role = staffMatch[1].toLowerCase() as WorkRole;
-    const table = Number(staffMatch[2]);
-    if (!isValidTable(table)) return null;
-    return { role, floor: ROLE_SHARD_INDEX[role], table };
-  }
-
-  const legacyMatch = /^F(\d+)_T(\d+)$/.exec(slotId);
-  if (legacyMatch) {
-    const floor = Number(legacyMatch[1]);
-    const table = Number(legacyMatch[2]);
-    if (!isValidFloor(floor) || !isValidTable(table)) return null;
-    return { role: 'employee', floor, table };
-  }
-
-  return null;
-}
-
-export function isValidFloor(floor: number): boolean {
-  return Number.isInteger(floor) && floor >= MIN_FLOOR && floor <= MAX_FLOOR;
-}
-
-export function isValidTable(table: number): boolean {
-  return Number.isInteger(table) && table >= MIN_TABLE && table <= MAX_TABLE;
-}
-
-export function isValidTableForRole(role: WorkRole, table: number): boolean {
-  if (isExecutiveRole(role)) return table === 0;
-  return isValidTable(table);
+export function isValidImageUrl(url: string, maxLen: number = AVATAR_MAX_LENGTH): boolean {
+  if (!url) return true;
+  if (url.length > maxLen) return false;
+  if (url.startsWith('/src/assets/images/') && !url.includes('..')) return true;
+  return /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(url);
 }
 
 export function validateMemberName(name: string): string | null {
@@ -185,92 +114,136 @@ export function validateGroupTitle(title: string): string | null {
 
 export function validateMessageText(text: string): string | null {
   const trimmed = text.trim();
-  if (trimmed.length === 0) return 'Enter a message to send.';
+  if (trimmed.length === 0) return 'Type a message to send.';
   if (trimmed.length > MESSAGE_MAX_LENGTH) return `Message exceeds ${MESSAGE_MAX_LENGTH} characters.`;
   return null;
 }
 
-export function truncatePreview(text: string): string {
+export function truncatePreview(text: string, maxLen = 120): string {
   const compact = text.replace(/\s+/g, ' ').trim();
-  if (compact.length <= PREVIEW_MAX_LENGTH) return compact;
-  return compact.slice(0, PREVIEW_MAX_LENGTH - 1) + '…';
+  if (compact.length <= maxLen) return compact;
+  return compact.slice(0, maxLen - 1) + '…';
 }
 
-export function makeDmRoomId(slotA: string, slotB: string): string {
-  const [first, second] = [slotA, slotB].sort();
+export function makeDmRoomId(userA: string, userB: string): string {
+  const [first, second] = [userA, userB].sort();
   return `dm_${first}__${second}`;
 }
 
 export function makeGroupRoomId(seed: string): string {
   const clean = seed.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12);
-  return `grp_${clean || 'team'}_${Date.now().toString(36)}`;
-}
-
-/**
- * Strips messages older than MESSAGE_TTL_MS (10 minutes) and caps to MAX_ACTIVE_MESSAGES (60).
- * Called on every send (free automatic cleanup with zero extra Firestore delete writes!)
- * and on the client timer for immediate visual removal.
- */
-export function pruneExpiredMessages(
-  messages: ChatMessage[],
-  nowMs: number,
-  ttlMs: number = MESSAGE_TTL_MS,
-  maxMessages: number = MAX_ACTIVE_MESSAGES,
-): ChatMessage[] {
-  const cutoff = nowMs - ttlMs;
-  const active = messages.filter((m) => typeof m.ts === 'number' && m.ts > cutoff);
-  if (active.length <= maxMessages) return active;
-  return active.slice(active.length - maxMessages);
-}
-
-export function isRoomPreviewActive(room: ChatRoom, nowMs: number, ttlMs: number = MESSAGE_TTL_MS): boolean {
-  return room.lastMessageAtMs > 0 && nowMs - room.lastMessageAtMs < ttlMs;
-}
-
-export function formatRemainingTime(messageTs: number, nowMs: number, ttlMs: number = MESSAGE_TTL_MS): string {
-  const remainingMs = messageTs + ttlMs - nowMs;
-  if (remainingMs <= 0) return '0s';
-  const totalSec = Math.ceil(remainingMs / 1000);
-  if (totalSec < 60) return `${totalSec}s`;
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return secs === 0 ? `${mins}m` : `${mins}m ${secs.toString().padStart(2, '0')}s`;
+  return `grp_${clean || 'chat'}_${Date.now().toString(36)}`;
 }
 
 export function formatMessageClock(ts: number): string {
-  const date = new Date(ts);
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-export function formatRelativeTime(ts: number, nowMs: number): string {
-  if (!ts || nowMs - ts >= MESSAGE_TTL_MS) return '';
+export function formatChatListTime(ts: number, nowMs: number = Date.now()): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const now = new Date(nowMs);
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return formatMessageClock(ts);
+
+  const yesterday = new Date(nowMs - 86_400_000);
+  const isYesterday =
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate();
+  if (isYesterday) return 'Yesterday';
+
+  return d.toLocaleDateString([], { day: '2-digit', month: 'short' });
+}
+
+export function formatStatusTime(ts: number, nowMs: number = Date.now()): string {
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
-  if (diffSec < 60) return 'now';
+  if (diffSec < 60) return 'Just now';
   const diffMin = Math.floor(diffSec / 60);
-  return `${diffMin}m`;
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return formatChatListTime(ts, nowMs);
 }
 
-/**
- * Computes which message ID displays each member's "Seen" avatar.
- * Each other participant appears once — beneath the latest visible message they have read.
- */
+export function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'PC';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+export function getRoomDisplayInfo(
+  room: ChatRoom,
+  selfId: string,
+  userMap: Record<string, PadminiUser>,
+): { title: string; subtitle: string; primaryAvatar: string; otherUser: PadminiUser | null } {
+  if (room.type === 'group') {
+    const names = room.participantIds
+      .map((id) => (id === selfId ? 'You' : userMap[id]?.name?.split(' ')[0] ?? ''))
+      .filter(Boolean)
+      .slice(0, 4);
+    return {
+      title: room.title || 'Group Chat',
+      subtitle: names.length > 0 ? names.join(', ') : `${room.participantIds.length} members`,
+      primaryAvatar: '',
+      otherUser: null,
+    };
+  }
+
+  const otherId = room.participantIds.find((id) => id !== selfId) ?? selfId;
+  const other = userMap[otherId] ?? null;
+  if (other) {
+    return {
+      title: other.name,
+      subtitle: formatPhone(other.phone),
+      primaryAvatar: other.avatar,
+      otherUser: other,
+    };
+  }
+  return {
+    title: 'Padmini User',
+    subtitle: '',
+    primaryAvatar: '',
+    otherUser: null,
+  };
+}
+
+export function isRoomUnread(room: ChatRoom, selfId: string): boolean {
+  if (!room.lastMessageAtMs) return false;
+  const myRead = room.readBy[selfId] ?? 0;
+  return room.lastMessageAtMs > myRead;
+}
+
+export function isMessageReadByAll(
+  msg: ChatMessage,
+  room: ChatRoom,
+  selfId: string,
+): boolean {
+  const others = room.participantIds.filter((id) => id !== selfId);
+  if (others.length === 0) return false;
+  return others.every((id) => (room.readBy[id] ?? 0) >= msg.ts);
+}
+
 export function getSeenByMessageMap(
   messages: ChatMessage[],
   readBy: Record<string, number>,
-  selfSlot: string,
-  memberMap: Record<string, MemberEntry>,
+  selfId: string,
+  userMap: Record<string, PadminiUser>,
   participantIds: string[],
 ): Record<string, SeenReceiptInfo[]> {
   const result: Record<string, SeenReceiptInfo[]> = {};
   if (messages.length === 0) return result;
 
   const participantSet = new Set(participantIds);
-  for (const [slotId, seenTs] of Object.entries(readBy)) {
-    if (slotId === selfSlot) continue;
-    if (!participantSet.has(slotId)) continue;
+  for (const [userId, seenTs] of Object.entries(readBy)) {
+    if (userId === selfId) continue;
+    if (!participantSet.has(userId)) continue;
     if (typeof seenTs !== 'number' || seenTs <= 0) continue;
 
-    // Find the latest message whose ts <= seenTs
     let targetMsg: ChatMessage | null = null;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       if (messages[i].ts <= seenTs) {
@@ -280,16 +253,13 @@ export function getSeenByMessageMap(
     }
     if (!targetMsg) continue;
 
-    const info = memberMap[slotId];
-    const parsed = parseSlotId(slotId);
-    const role: WorkRole = info?.role ?? parsed?.role ?? 'employee';
+    const info = userMap[userId];
+    if (!info) continue;
     const entry: SeenReceiptInfo = {
-      memberId: slotId,
-      name: info?.name ?? formatRoleLabel(role),
-      avatar: info?.avatar ?? '',
-      role,
-      floor: info?.floor ?? parsed?.floor ?? ROLE_SHARD_INDEX[role],
-      table: info?.table ?? parsed?.table ?? 0,
+      userId,
+      name: info.name,
+      avatar: info.avatar,
+      phone: info.phone,
       seenAtMs: seenTs,
     };
 
@@ -302,65 +272,15 @@ export function getSeenByMessageMap(
   return result;
 }
 
-export function getRoomDisplayInfo(
-  room: ChatRoom,
-  selfSlot: string,
-  memberMap: Record<string, MemberEntry>,
-): { title: string; subtitle: string; primaryAvatar: string; primaryMember: MemberEntry | null } {
-  if (room.type === 'group') {
-    return {
-      title: room.title || 'Team Group',
-      subtitle: `${room.participantIds.length} members`,
-      primaryAvatar: '',
-      primaryMember: null,
-    };
-  }
-
-  const otherSlot = room.participantIds.find((id) => id !== selfSlot) ?? selfSlot;
-  const other = memberMap[otherSlot] ?? null;
-  if (other) {
-    return {
-      title: other.name,
-      subtitle: formatMemberLocationLong(other.role, other.table),
-      primaryAvatar: other.avatar,
-      primaryMember: other,
-    };
-  }
-
-  const parsed = parseSlotId(otherSlot);
-  if (parsed) {
-    return {
-      title: isExecutiveRole(parsed.role) ? formatRoleLabel(parsed.role) : `${formatRoleLabel(parsed.role)} · Table ${parsed.table}`,
-      subtitle: formatMemberLocationLong(parsed.role, parsed.table),
-      primaryAvatar: '',
-      primaryMember: null,
-    };
-  }
-
-  return {
-    title: otherSlot,
-    subtitle: 'Team member',
-    primaryAvatar: '',
-    primaryMember: null,
-  };
+export function matchesUserQuery(user: PadminiUser, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return false;
+  const digits = q.replace(/\D/g, '');
+  if (user.name.toLowerCase().includes(q)) return true;
+  if (digits.length >= 3 && user.phone.includes(digits)) return true;
+  return false;
 }
 
-export function getInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return 'PC';
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-}
-
-export function isRoomUnread(room: ChatRoom, selfSlot: string, nowMs: number): boolean {
-  if (!isRoomPreviewActive(room, nowMs)) return false;
-  const myRead = room.readBy[selfSlot] ?? 0;
-  return room.lastMessageAtMs > myRead;
-}
-
-/**
- * Clamps image pan offsets inside the square crop frame so no blank corners ever show.
- */
 export function clampCropOffset(
   offsetX: number,
   offsetY: number,

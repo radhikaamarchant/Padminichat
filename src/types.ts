@@ -1,27 +1,34 @@
-export type AppMode = 'chat' | 'member';
-export type BackendMode = 'firebase' | 'preview';
+export type AppTab = 'chats' | 'status' | 'people' | 'profile';
 export type RoomFilter = 'all' | 'dm' | 'group';
-export type WorkRole = 'founder' | 'ceo' | 'hr' | 'manager' | 'employee';
-export type LoginTab = 'login' | 'create';
 
-export interface MemberEntry {
-  uid: string;
-  memberId: string; // e.g. WORK_FOUNDER, WORK_CEO, WORK_HR, WORK_MANAGER_T15, WORK_EMPLOYEE_T42
+export interface PadminiUser {
+  id: string;
+  phone: string; // unique 10-digit auto-generated Padmini number (e.g. "9000148293")
   name: string;
-  role: WorkRole;
-  floor: number; // internal directory shard index (0=founder, 1=ceo, 2=hr, 3=manager, 4=employee)
-  table: number; // 0 for Founder/CEO/HR (no table), 1..100 for Manager/Employee
   avatar: string; // compact data URL or bundled asset path
+  about: string; // short WhatsApp-style bio/about line
+  createdAtMs: number;
   updatedAtMs: number;
+  online?: boolean;
+}
+
+export interface ChatAttachment {
+  fileId: string;
+  kind: 'image' | 'pdf' | 'file';
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  url: string;
 }
 
 export interface ChatMessage {
   id: string;
-  senderSlot: string;
-  senderUid: string;
+  roomId: string;
+  senderId: string;
   senderName: string;
   text: string;
-  ts: number; // epoch ms
+  ts: number;
+  attachment?: ChatAttachment | null;
 }
 
 export interface ChatRoom {
@@ -29,23 +36,39 @@ export interface ChatRoom {
   type: 'dm' | 'group';
   title: string;
   participantIds: string[];
-  participantUids: string[];
-  createdByUid: string;
-  createdBySlot: string;
+  createdById: string;
   lastMessageText: string;
   lastMessageSender: string;
   lastMessageAtMs: number;
-  readBy: Record<string, number>;
-  createdAtMs?: number;
-  updatedAtMs?: number;
+  readBy: Record<string, number>; // userId -> latest read message timestamp
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface UserStatus {
+  id: string;
+  userId: string;
+  kind: 'text' | 'image';
+  text: string;
+  bgColor: string;
+  imageUrl: string;
+  createdAtMs: number;
+  viewerIds: string[]; // users who viewed this status
 }
 
 export interface SeenReceiptInfo {
-  memberId: string;
+  userId: string;
   name: string;
   avatar: string;
-  role: WorkRole;
-  floor: number;
-  table: number;
+  phone: string;
   seenAtMs: number;
+}
+
+export interface InitialSyncPayload {
+  self: PadminiUser;
+  users: PadminiUser[];
+  rooms: ChatRoom[];
+  messagesByRoom: Record<string, ChatMessage[]>;
+  statuses: UserStatus[];
+  onlineUserIds: string[];
 }

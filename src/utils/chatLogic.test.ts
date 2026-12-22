@@ -1,170 +1,156 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
+import test from 'node:test';
 import {
-  MESSAGE_TTL_MS,
-  MAX_ACTIVE_MESSAGES,
   clampCropOffset,
+  classifyAttachmentKind,
   computeBaseCoverScale,
-  formatMemberLocation,
-  formatMemberLocationLong,
-  formatRemainingTime,
-  formatRoleLabel,
+  formatAttachmentPreview,
+  formatChatListTime,
+  formatFileSize,
+  formatPhone,
+  formatStatusTime,
   getInitials,
+  getRoomDisplayInfo,
   getSeenByMessageMap,
-  isExecutiveRole,
-  isValidTableForRole,
+  isMessageReadByAll,
+  isRoomUnread,
+  isValidImageUrl,
+  isValidPhone,
   makeDmRoomId,
-  makeWorkSlotId,
-  parseSlotId,
-  pruneExpiredMessages,
+  matchesUserQuery,
+  normalizeDigits,
+  sanitizeFileName,
+  truncatePreview,
   validateGroupTitle,
   validateMemberName,
   validateMessageText,
-} from './chatLogic';
-import type { ChatMessage, MemberEntry } from '../types';
+} from './chatLogic.ts';
+import type { ChatMessage, ChatRoom, PadminiUser } from '../types.ts';
 
-test('work role labels, executive no-table rules, and slot IDs', () => {
-  assert.equal(formatRoleLabel('founder'), 'Founder');
-  assert.equal(formatRoleLabel('ceo'), 'CEO');
-  assert.equal(formatRoleLabel('hr'), 'HR');
-  assert.equal(formatRoleLabel('manager'), 'Manager');
-  assert.equal(formatRoleLabel('employee'), 'Employee');
+const alice: PadminiUser = {
+  id: 'u_alice',
+  phone: '9000100001',
+  name: 'Priya Patel',
+  avatar: '/src/assets/images/avatar_priya_patel_1797883514272.jpg',
+  about: 'Hello',
+  createdAtMs: 1000,
+  updatedAtMs: 1000,
+};
 
-  assert.equal(isExecutiveRole('founder'), true);
-  assert.equal(isExecutiveRole('ceo'), true);
-  assert.equal(isExecutiveRole('hr'), true);
-  assert.equal(isExecutiveRole('manager'), false);
-  assert.equal(isExecutiveRole('employee'), false);
+const bob: PadminiUser = {
+  id: 'u_bob',
+  phone: '9000100002',
+  name: 'Rahul Desai',
+  avatar: '',
+  about: 'Busy',
+  createdAtMs: 1000,
+  updatedAtMs: 1000,
+};
 
-  assert.equal(isValidTableForRole('founder', 0), true);
-  assert.equal(isValidTableForRole('founder', 12), false);
-  assert.equal(isValidTableForRole('ceo', 0), true);
-  assert.equal(isValidTableForRole('hr', 0), true);
-  assert.equal(isValidTableForRole('manager', 0), false);
-  assert.equal(isValidTableForRole('manager', 1), true);
-  assert.equal(isValidTableForRole('employee', 100), true);
-  assert.equal(isValidTableForRole('employee', 101), false);
-
-  assert.equal(makeWorkSlotId('founder', 0), 'WORK_FOUNDER');
-  assert.equal(makeWorkSlotId('ceo', 5), 'WORK_CEO');
-  assert.equal(makeWorkSlotId('hr', 9), 'WORK_HR');
-  assert.equal(makeWorkSlotId('manager', 15), 'WORK_MANAGER_T15');
-  assert.equal(makeWorkSlotId('employee', 42), 'WORK_EMPLOYEE_T42');
-
-  assert.equal(formatMemberLocation('founder', 0), 'Founder');
-  assert.equal(formatMemberLocation('ceo', 0), 'CEO');
-  assert.equal(formatMemberLocation('manager', 15), 'Manager · T15');
-  assert.equal(formatMemberLocationLong('employee', 42), 'Employee · Table 42');
-
-  assert.deepEqual(parseSlotId('WORK_FOUNDER'), { role: 'founder', floor: 0, table: 0 });
-  assert.deepEqual(parseSlotId('WORK_CEO'), { role: 'ceo', floor: 1, table: 0 });
-  assert.deepEqual(parseSlotId('WORK_HR'), { role: 'hr', floor: 2, table: 0 });
-  assert.deepEqual(parseSlotId('WORK_MANAGER_T15'), { role: 'manager', floor: 3, table: 15 });
-  assert.deepEqual(parseSlotId('WORK_EMPLOYEE_T100'), { role: 'employee', floor: 4, table: 100 });
-  assert.deepEqual(parseSlotId('F0_T1'), { role: 'employee', floor: 0, table: 1 });
-  assert.equal(parseSlotId('WORK_EMPLOYEE_T101'), null);
-  assert.equal(parseSlotId('WORK_INTERN'), null);
+test('phone formatting and validation', () => {
+  assert.equal(formatPhone('9000148293'), '90001 48293');
+  assert.equal(normalizeDigits('900-01 48293 extra'), '9000148293');
+  assert.equal(isValidPhone('9000148293'), true);
+  assert.equal(isValidPhone('1234567890'), false);
+  assert.equal(isValidPhone('90001'), false);
 });
 
-test('DM room IDs are deterministic regardless of participant order', () => {
-  const id1 = makeDmRoomId('WORK_FOUNDER', 'WORK_MANAGER_T15');
-  const id2 = makeDmRoomId('WORK_MANAGER_T15', 'WORK_FOUNDER');
-  assert.equal(id1, id2);
-  assert.equal(id1, 'dm_WORK_FOUNDER__WORK_MANAGER_T15');
+test('image URL allowlist blocks unsafe schemes', () => {
+  assert.equal(isValidImageUrl(''), true);
+  assert.equal(isValidImageUrl('/src/assets/images/avatar_priya.jpg'), true);
+  assert.equal(isValidImageUrl('/src/assets/images/../secret.txt'), false);
+  assert.equal(isValidImageUrl('data:image/jpeg;base64,AAAA'), true);
+  assert.equal(isValidImageUrl('javascript:alert(1)'), false);
 });
 
-test('pruneExpiredMessages deletes messages older than 10 minutes and caps at 60', () => {
-  const now = 1_700_000_000_000;
-  const expired: ChatMessage = {
-    id: 'm_old',
-    senderSlot: 'WORK_CEO',
-    senderUid: 'u1',
-    senderName: 'Old',
-    text: 'Expired message',
-    ts: now - MESSAGE_TTL_MS - 1,
-  };
-  const exactBoundary: ChatMessage = {
-    id: 'm_eq',
-    senderSlot: 'WORK_CEO',
-    senderUid: 'u1',
-    senderName: 'Boundary',
-    text: 'Exact 10m',
-    ts: now - MESSAGE_TTL_MS,
-  };
-  const active: ChatMessage = {
-    id: 'm_new',
-    senderSlot: 'WORK_HR',
-    senderUid: 'u2',
-    senderName: 'New',
-    text: 'Still live',
-    ts: now - 30_000,
-  };
-
-  const pruned = pruneExpiredMessages([expired, exactBoundary, active], now);
-  assert.equal(pruned.length, 1);
-  assert.equal(pruned[0].id, 'm_new');
-
-  const burst: ChatMessage[] = Array.from({ length: 75 }, (_, i) => ({
-    id: `m_${i}`,
-    senderSlot: 'WORK_EMPLOYEE_T1',
-    senderUid: 'u1',
-    senderName: 'Burst',
-    text: `msg ${i}`,
-    ts: now - 10_000 + i,
-  }));
-  const capped = pruneExpiredMessages(burst, now);
-  assert.equal(capped.length, MAX_ACTIVE_MESSAGES);
-  assert.equal(capped[0].id, 'm_15');
-  assert.equal(capped[capped.length - 1].id, 'm_74');
+test('input validation helpers', () => {
+  assert.equal(validateMemberName('A'), 'Name must be at least 2 characters.');
+  assert.equal(validateMemberName('Priya'), null);
+  assert.equal(validateGroupTitle(' '), 'Group name must be at least 2 characters.');
+  assert.equal(validateGroupTitle('Team Chat'), null);
+  assert.equal(validateMessageText(''), 'Type a message to send.');
+  assert.equal(validateMessageText('Hello!'), null);
+  assert.equal(truncatePreview('Hello    world', 20), 'Hello world');
 });
 
-test('formatRemainingTime formats countdown cleanly', () => {
-  const now = 1_000_000;
-  assert.equal(formatRemainingTime(now - MESSAGE_TTL_MS + 45_000, now), '45s');
-  assert.equal(formatRemainingTime(now - MESSAGE_TTL_MS + 125_000, now), '2m 05s');
-  assert.equal(formatRemainingTime(now - MESSAGE_TTL_MS, now), '0s');
+test('deterministic DM room IDs', () => {
+  assert.equal(makeDmRoomId('u_bob', 'u_alice'), makeDmRoomId('u_alice', 'u_bob'));
 });
 
-test('getSeenByMessageMap places each viewer avatar only on their latest read message', () => {
-  const messages: ChatMessage[] = [
-    { id: 'm1', senderSlot: 'WORK_FOUNDER', senderUid: 'u1', senderName: 'Me', text: 'Hi', ts: 1000 },
-    { id: 'm2', senderSlot: 'WORK_FOUNDER', senderUid: 'u1', senderName: 'Me', text: 'Update?', ts: 2000 },
-    { id: 'm3', senderSlot: 'WORK_FOUNDER', senderUid: 'u1', senderName: 'Me', text: 'Ready', ts: 3000 },
-  ];
-  const memberMap: Record<string, MemberEntry> = {
-    WORK_FOUNDER: { uid: 'u1', memberId: 'WORK_FOUNDER', name: 'Me', role: 'founder', floor: 0, table: 0, avatar: '', updatedAtMs: 0 },
-    WORK_CEO: { uid: 'u2', memberId: 'WORK_CEO', name: 'Priya', role: 'ceo', floor: 1, table: 0, avatar: 'p.jpg', updatedAtMs: 0 },
-    WORK_MANAGER_T9: { uid: 'u3', memberId: 'WORK_MANAGER_T9', name: 'Rahul', role: 'manager', floor: 3, table: 9, avatar: 'r.jpg', updatedAtMs: 0 },
-  };
-  const seen = getSeenByMessageMap(
-    messages,
-    { WORK_FOUNDER: 3000, WORK_CEO: 2500, WORK_MANAGER_T9: 3000 },
-    'WORK_FOUNDER',
-    memberMap,
-    ['WORK_FOUNDER', 'WORK_CEO', 'WORK_MANAGER_T9'],
-  );
-  assert.equal(seen['m1'], undefined);
-  assert.equal(seen['m2']?.length, 1);
-  assert.equal(seen['m2']?.[0].name, 'Priya');
-  assert.equal(seen['m3']?.length, 1);
-  assert.equal(seen['m3']?.[0].name, 'Rahul');
-});
-
-test('validation helpers enforce blueprint bounds', () => {
-  assert.notEqual(validateMemberName('A'), null);
-  assert.equal(validateMemberName('Priya Patel'), null);
-  assert.notEqual(validateGroupTitle(' '), null);
-  assert.equal(validateGroupTitle('Leadership Sync'), null);
-  assert.notEqual(validateMessageText('   '), null);
-  assert.notEqual(validateMessageText('x'.repeat(1001)), null);
-  assert.equal(validateMessageText('Hello team!'), null);
+test('time formatters for status and chat list', () => {
+  const now = new Date('2026-12-21T12:00:00Z').getTime();
+  assert.equal(formatStatusTime(now - 20_000, now), 'Just now');
+  assert.equal(formatStatusTime(now - 5 * 60_000, now), '5m ago');
+  assert.equal(formatStatusTime(now - 2 * 3600_000, now), '2h ago');
+  assert.equal(formatChatListTime(now - 86_400_000, now), 'Yesterday');
   assert.equal(getInitials('Priya Patel'), 'PP');
   assert.equal(getInitials('Meera'), 'ME');
 });
 
-test('crop math clamps offsets and covers crop frame', () => {
-  const scale = computeBaseCoverScale(800, 400, 240);
-  assert.equal(scale, 0.6); // height fills 240
-  const clamped = clampCropOffset(500, -500, 480, 240, 240);
-  assert.deepEqual(clamped, { x: 120, y: 0 });
+test('room display info, unread, double-tick read, and seen avatars', () => {
+  const userMap = { [alice.id]: alice, [bob.id]: bob };
+  const dmRoom: ChatRoom = {
+    roomId: makeDmRoomId(alice.id, bob.id),
+    type: 'dm',
+    title: '',
+    participantIds: [alice.id, bob.id],
+    createdById: alice.id,
+    lastMessageText: 'Hi',
+    lastMessageSender: 'Priya Patel',
+    lastMessageAtMs: 5000,
+    readBy: { [alice.id]: 5000, [bob.id]: 4000 },
+    createdAtMs: 1000,
+    updatedAtMs: 5000,
+  };
+  assert.equal(getRoomDisplayInfo(dmRoom, alice.id, userMap).title, 'Rahul Desai');
+  assert.equal(isRoomUnread(dmRoom, bob.id), true);
+  assert.equal(isRoomUnread(dmRoom, alice.id), false);
+
+  const msgs: ChatMessage[] = [
+    { id: 'm1', roomId: dmRoom.roomId, senderId: alice.id, senderName: 'Priya Patel', text: 'One', ts: 4000 },
+    { id: 'm2', roomId: dmRoom.roomId, senderId: alice.id, senderName: 'Priya Patel', text: 'Two', ts: 5000 },
+  ];
+  assert.equal(isMessageReadByAll(msgs[0], dmRoom, alice.id), true);
+  assert.equal(isMessageReadByAll(msgs[1], dmRoom, alice.id), false);
+
+  const seenMap = getSeenByMessageMap(msgs, dmRoom.readBy, alice.id, userMap, dmRoom.participantIds);
+  assert.equal(seenMap['m1']?.length, 1);
+  assert.equal(seenMap['m1']?.[0].name, 'Rahul Desai');
+  assert.equal(seenMap['m2'], undefined);
+});
+
+test('user lookup matching by name or phone', () => {
+  assert.equal(matchesUserQuery(alice, 'priya'), true);
+  assert.equal(matchesUserQuery(alice, '90001'), true);
+  assert.equal(matchesUserQuery(alice, 'rahul'), false);
+});
+
+test('image crop math stays clamped cleanly without negative zero', () => {
+  assert.equal(computeBaseCoverScale(1000, 500, 260), 0.52);
+  const clamped = clampCropOffset(500, -500, 300, 300, 260);
+  assert.equal(clamped.x, 20);
+  assert.equal(clamped.y, -20);
+  const zero = clampCropOffset(-0, 0, 260, 260, 260);
+  assert.equal(Object.is(zero.x, 0), true);
+});
+
+test('attachment sanitization, kind classification, and previews', () => {
+  assert.equal(sanitizeFileName('../../evil/report:final?.pdf'), 'report_final_.pdf');
+  assert.equal(classifyAttachmentKind('image/jpeg', 'photo.jpg'), 'image');
+  assert.equal(classifyAttachmentKind('application/pdf', 'doc.pdf'), 'pdf');
+  assert.equal(classifyAttachmentKind('text/plain', 'notes.txt'), 'file');
+  assert.equal(formatFileSize(512), '512 B');
+  assert.equal(formatFileSize(2048), '2.0 KB');
+  assert.equal(formatFileSize(2 * 1024 * 1024), '2.0 MB');
+  assert.equal(
+    formatAttachmentPreview({
+      fileId: 'f1',
+      kind: 'pdf',
+      name: 'invoice.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 1024,
+      url: '/api/files/f1',
+    }),
+    'PDF · invoice.pdf',
+  );
 });

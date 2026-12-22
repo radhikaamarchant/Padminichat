@@ -208,7 +208,7 @@ service cloud.firestore {
     // ---------- Chat Rooms (DM & Group) ----------
     match /rooms/{roomId} {
       allow get: if isVerifiedEmail() && isValidRoomId(roomId) &&
-        (request.auth.uid in existing().participantUids);
+        (resource == null || (request.auth.uid in existing().participantUids));
       allow list: if isVerifiedEmail() &&
         (request.auth.uid in resource.data.participantUids);
       allow create: if isVerifiedEmail() && isValidRoomId(roomId) &&
